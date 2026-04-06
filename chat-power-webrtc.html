@@ -1,0 +1,1329 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>WebRTC Group Chat</title>
+<link rel="stylesheet" href="styles.css">
+<style>
+/* ── Auth Screen ─────────────────────────────────────────────── */
+#authScreen { display:none; width:100%; max-width:420px; margin:0 auto; }
+#authScreen.active { display:block; }
+
+.auth-tabs {
+  display:flex; border-radius:var(--radius) var(--radius) 0 0;
+  overflow:hidden; border:1px solid var(--border); border-bottom:none;
+}
+.auth-tab {
+  flex:1; padding:12px; text-align:center;
+  font-size:13px; font-weight:600; cursor:pointer;
+  background:var(--surface2); color:var(--muted);
+  transition:background 0.2s, color 0.2s; border:none; outline:none;
+}
+.auth-tab.active { background:var(--surface); color:var(--text); }
+
+.auth-card {
+  background:var(--surface); border:1px solid var(--border);
+  border-radius:0 0 var(--radius) var(--radius);
+  padding:24px; display:flex; flex-direction:column; gap:16px;
+}
+.auth-logo {
+  text-align:center; margin-bottom:4px;
+}
+.auth-logo .big-icon { font-size:42px; display:block; margin-bottom:6px; }
+.auth-logo h2 { font-size:18px; font-weight:700; margin-bottom:2px; }
+.auth-logo p  { font-size:12px; color:var(--muted); }
+
+.auth-error {
+  background:rgba(239,68,68,0.1); border:1px solid rgba(239,68,68,0.3);
+  border-radius:var(--radius-sm); padding:10px 12px;
+  font-size:13px; color:var(--red); display:none;
+}
+.auth-error.show { display:block; }
+
+.auth-success {
+  background:rgba(34,197,94,0.1); border:1px solid rgba(34,197,94,0.3);
+  border-radius:var(--radius-sm); padding:10px 12px;
+  font-size:13px; color:var(--green); display:none;
+}
+.auth-success.show { display:block; }
+
+.field-row { display:flex; flex-direction:column; gap:5px; }
+.input-wrap { position:relative; }
+.input-wrap input { padding-right:36px; }
+.toggle-pw {
+  position:absolute; right:10px; top:50%; transform:translateY(-50%);
+  background:none; border:none; cursor:pointer; color:var(--muted);
+  font-size:14px; padding:2px;
+}
+
+/* ── User bar (shown when logged in) ────────────────────────── */
+.user-bar {
+  display:none; align-items:center; gap:10px;
+  margin-left:auto;
+}
+.user-bar.show { display:flex; }
+.user-avatar {
+  width:30px; height:30px; border-radius:50%;
+  background:linear-gradient(135deg,var(--accent),#a855f7);
+  display:flex; align-items:center; justify-content:center;
+  font-size:14px; font-weight:700; color:#fff; flex-shrink:0;
+}
+.user-name { font-size:13px; font-weight:500; }
+.btn-logout { padding:5px 12px; font-size:12px; }
+
+/* ── Host action buttons in chat header ──────────────────────── */
+.host-actions { display:none; align-items:center; gap:6px; }
+.host-actions.show { display:flex; }
+.btn-host-exit   { background:var(--amber); color:#000; }
+.btn-host-exit:hover:not(:disabled) { background:#d97706; }
+.btn-host-delete { background:var(--red); color:#fff; }
+.btn-host-delete:hover:not(:disabled) { background:#dc2626; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="logo">📡</div>
+  <div>
+    <h1>WebRTC Group Chat</h1>
+    <p>Up to 4 participants · viewer mode · no server</p>
+  </div>
+  <!-- User bar (visible after login) -->
+  <div class="user-bar" id="userBar">
+    <div class="user-avatar" id="userAvatarLetter">?</div>
+    <span class="user-name" id="userBarName">—</span>
+    <button class="btn btn-secondary btn-logout" id="btnLogout">Sign out</button>
+  </div>
+  <div class="status-dot" id="statusDot"></div>
+</header>
+
+<!-- ═══════════════ AUTH SCREEN ═══════════════ -->
+<div class="screen active" id="authScreen">
+  <div class="auth-logo">
+    <span class="big-icon">📡</span>
+    <h2>WebRTC Group Chat</h2>
+    <p>Sign in to create and join rooms</p>
+  </div>
+
+  <div class="auth-tabs">
+    <button class="auth-tab active" id="tabLogin"    onclick="switchAuthTab('login')">Sign In</button>
+    <button class="auth-tab"        id="tabRegister" onclick="switchAuthTab('register')">Register</button>
+  </div>
+
+  <div class="auth-card">
+    <div class="auth-error"   id="authError"></div>
+    <div class="auth-success" id="authSuccess"></div>
+
+    <!-- LOGIN FORM -->
+    <div id="loginForm">
+      <div style="display:flex;flex-direction:column;gap:14px;">
+        <div class="field-row">
+          <label for="loginUsername">Username</label>
+          <input type="text" id="loginUsername" placeholder="your_username" autocomplete="username" />
+        </div>
+        <div class="field-row">
+          <label for="loginPassword">Password</label>
+          <div class="input-wrap">
+            <input type="password" id="loginPassword" placeholder="••••••••" autocomplete="current-password" />
+            <button class="toggle-pw" type="button" onclick="togglePw('loginPassword',this)">👁️</button>
+          </div>
+        </div>
+        <button class="btn btn-primary" id="btnLogin">Sign In</button>
+      </div>
+    </div>
+
+    <!-- REGISTER FORM -->
+    <div id="registerForm" style="display:none;">
+      <div style="display:flex;flex-direction:column;gap:14px;">
+        <div class="field-row">
+          <label for="regDisplayName">Display Name</label>
+          <input type="text" id="regDisplayName" placeholder="e.g. Alice" maxlength="30" />
+        </div>
+        <div class="field-row">
+          <label for="regUsername">Username <span style="color:var(--muted);font-size:11px;">(3-20 chars, letters/numbers/_)</span></label>
+          <input type="text" id="regUsername" placeholder="alice_99" maxlength="20" autocomplete="username" />
+        </div>
+        <div class="field-row">
+          <label for="regPassword">Password <span style="color:var(--muted);font-size:11px;">(min 6 chars)</span></label>
+          <div class="input-wrap">
+            <input type="password" id="regPassword" placeholder="••••••••" autocomplete="new-password" />
+            <button class="toggle-pw" type="button" onclick="togglePw('regPassword',this)">👁️</button>
+          </div>
+        </div>
+        <div class="field-row">
+          <label for="regPasswordConfirm">Confirm Password</label>
+          <div class="input-wrap">
+            <input type="password" id="regPasswordConfirm" placeholder="••••••••" autocomplete="new-password" />
+            <button class="toggle-pw" type="button" onclick="togglePw('regPasswordConfirm',this)">👁️</button>
+          </div>
+        </div>
+        <button class="btn btn-primary" id="btnRegister">Create Account</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════════ LOBBY SCREEN ═══════════════ -->
+<div class="screen" id="lobbyScreen">
+  <div class="lobby-grid">
+
+    <!-- Create room -->
+    <div class="card">
+      <div class="card-header"><div class="dot"></div>Create a Room</div>
+      <div class="card-body">
+        <div>
+          <label for="roomNameInput">Room Name</label>
+          <input type="text" id="roomNameInput" placeholder="e.g. Friday Standup" maxlength="40" />
+        </div>
+        <div>
+          <label for="topicInput">Topic (optional)</label>
+          <input type="text" id="topicInput" placeholder="What's the meeting about?" maxlength="80" />
+        </div>
+        <button class="btn btn-primary" id="btnCreate">🎙️ Create &amp; Host Room</button>
+      </div>
+    </div>
+
+    <!-- Browse / join rooms -->
+    <div class="card" style="display:flex;flex-direction:column;">
+      <div class="card-header"><div class="dot"></div>Browse Rooms</div>
+      <div class="refresh-row">
+        <span class="hint" id="roomsHint">Loading rooms…</span>
+        <button class="btn btn-secondary" id="btnRefreshRooms">⟳ Refresh</button>
+      </div>
+      <div class="room-list" id="roomList">
+        <div class="empty-state"><div class="big">🔍</div>Loading…</div>
+      </div>
+    </div>
+
+    <!-- Join by ID -->
+    <div class="card" style="grid-column:1/-1;">
+      <div class="card-header"><div class="dot"></div>Join by Room ID</div>
+      <div class="card-body" style="flex-direction:row;flex-wrap:wrap;align-items:flex-end;gap:12px;">
+        <div style="flex:2;min-width:200px;">
+          <label for="roomIdInput">Room ID</label>
+          <input type="text" id="roomIdInput" placeholder="Paste room ID here…" maxlength="50" />
+        </div>
+        <button class="btn btn-secondary" id="btnJoinById" style="flex:0 0 auto;padding:10px 20px;">Join Room</button>
+      </div>
+    </div>
+
+  </div>
+</div>
+
+<!-- ═══════════════ CHAT SCREEN ═══════════════ -->
+<div class="screen" id="chatScreen">
+
+  <div class="chat-header">
+    <span style="font-size:18px;">📡</span>
+    <div style="flex:1;">
+      <div style="font-weight:600; font-size:15px;" id="chatRoomName">—</div>
+      <div style="font-size:11px;color:var(--muted);" id="chatRoomTopic"></div>
+    </div>
+    <span class="room-id-badge" id="chatRoomId">—</span>
+    <span class="role-badge" id="myRoleBadge">—</span>
+    <!-- Host-only controls -->
+    <div class="host-actions" id="hostActions">
+      <button class="btn btn-host-exit"   id="btnHostExit"   style="padding:8px 14px;font-size:12px;">⏸ Step Away</button>
+      <button class="btn btn-host-delete" id="btnHostDelete" style="padding:8px 14px;font-size:12px;">🗑 Delete Room</button>
+    </div>
+    <button class="btn btn-danger" id="btnLeave" style="flex:0 0 auto;padding:8px 16px;">Leave</button>
+  </div>
+
+  <div class="chat-layout">
+
+    <!-- Videos + controls -->
+    <div>
+      <div class="videos-container">
+        <div class="videos" id="videosGrid">
+          <!-- Slot 0 — local -->
+          <div class="video-wrap" id="slot0">
+            <video id="localVideo" autoplay muted playsinline></video>
+            <div class="video-label" id="slot0Label">You</div>
+            <div class="video-placeholder" id="localPlaceholder">
+              <div class="avatar">🙂</div><span>Camera off</span>
+            </div>
+          </div>
+          <!-- Slots 1-3 — remote peers -->
+          <div class="video-wrap empty" id="slot1">
+            <div class="video-placeholder">
+              <div class="avatar">👤</div><span>Waiting…</span>
+            </div>
+            <div class="video-label" id="slot1Label" style="display:none;"></div>
+          </div>
+          <div class="video-wrap empty" id="slot2">
+            <div class="video-placeholder">
+              <div class="avatar">👤</div><span>Waiting…</span>
+            </div>
+            <div class="video-label" id="slot2Label" style="display:none;"></div>
+          </div>
+          <div class="video-wrap empty" id="slot3">
+            <div class="video-placeholder">
+              <div class="avatar">👤</div><span>Waiting…</span>
+            </div>
+            <div class="video-label" id="slot3Label" style="display:none;"></div>
+          </div>
+        </div>
+
+        <!-- Viewer banner -->
+        <div class="viewer-banner" id="viewerBanner">
+          <span class="vb-text">👁️ You are watching as a viewer</span>
+          <button class="btn btn-amber" id="btnRequestJoin">Request to Join</button>
+        </div>
+
+        <div class="controls">
+          <button class="ctrl-btn" id="btnMic"    title="Toggle mic">🎙️</button>
+          <button class="ctrl-btn" id="btnCam"    title="Toggle camera">📷</button>
+          <button class="ctrl-btn hangup" id="btnHangup" title="Leave call">📵</button>
+          <button class="ctrl-btn" id="btnScreen" title="Share screen">🖥️</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Sidebar -->
+    <div class="chat-sidebar">
+
+      <!-- Participants -->
+      <div class="card">
+        <div class="card-header"><div class="dot"></div>Participants <span id="participantCountBadge" style="margin-left:auto;font-size:11px;color:var(--muted);">0 / 4</span></div>
+        <div class="participant-list" id="participantList"></div>
+      </div>
+
+      <!-- Log -->
+      <div class="card" style="flex:1;">
+        <div class="card-header"><div class="dot"></div>Log</div>
+        <div class="log-body" id="logBody"></div>
+      </div>
+
+    </div>
+  </div>
+</div>
+
+<div class="status-bar">
+  <span id="statusText">Not connected</span>
+  <span class="pill" id="statusPill">Idle</span>
+</div>
+
+<!-- Incoming call notification -->
+<div class="notif" id="incomingNotif">
+  <div class="notif-icon">📞</div>
+  <div class="notif-wrap">
+    <div class="notif-title">Incoming Connection</div>
+    <div class="notif-sub" id="incomingFrom">Someone wants to join</div>
+    <div class="notif-btns">
+      <button class="btn btn-green"     id="btnAccept">Accept</button>
+      <button class="btn btn-secondary" id="btnDecline">Decline</button>
+    </div>
+  </div>
+</div>
+
+<!-- Join request notification (shown to host) -->
+<div class="notif" id="joinRequestNotif">
+  <div class="notif-icon">🙋</div>
+  <div class="notif-wrap">
+    <div class="notif-title">Join Request</div>
+    <div class="notif-sub" id="joinRequestFrom">A viewer wants to join the call</div>
+    <div class="notif-btns">
+      <button class="btn btn-green"     id="btnAllowJoin">Allow</button>
+      <button class="btn btn-secondary" id="btnDenyJoin">Deny</button>
+    </div>
+  </div>
+</div>
+
+<!-- Join request sent notification -->
+<div class="notif" id="joinSentNotif">
+  <div class="notif-icon">⏳</div>
+  <div class="notif-wrap">
+    <div class="notif-title">Request Sent</div>
+    <div class="notif-sub">Waiting for the host to accept…</div>
+  </div>
+</div>
+
+<!-- Host stepped away notification (visible to participants) -->
+<div class="notif" id="hostAwayNotif">
+  <div class="notif-icon">⏸</div>
+  <div class="notif-wrap">
+    <div class="notif-title">Host Stepped Away</div>
+    <div class="notif-sub">The host has temporarily left the room.</div>
+  </div>
+</div>
+
+<script>
+// ═══════════════════════════════════════════════════════════════════
+// CONFIG
+// ═══════════════════════════════════════════════════════════════════
+const SIGNALING_URL   = "https://script.google.com/macros/s/AKfycbxTqE2wDUh20h60mrc2Yh52cH4IhNIgSUSQsJWLc9QReVr7rKZAlVF4JhiLqkTLPxny/exec";
+const MAX_PARTICIPANTS = 4;
+const POLL_INTERVAL   = 2500; // ms
+
+const ICE_SERVERS = { iceServers: [
+  { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:stun1.l.google.com:19302" },
+  { urls: "stun:stun2.l.google.com:19302" },
+] };
+
+// ═══════════════════════════════════════════════════════════════════
+// AUTH STATE  (persisted to sessionStorage)
+// ═══════════════════════════════════════════════════════════════════
+let currentUser = null; // { userId, username, displayName }
+
+function loadSession() {
+  try {
+    const s = sessionStorage.getItem("webrtc_user");
+    if (s) currentUser = JSON.parse(s);
+  } catch (_) {}
+}
+function saveSession(user) {
+  currentUser = user;
+  sessionStorage.setItem("webrtc_user", JSON.stringify(user));
+}
+function clearSession() {
+  currentUser = null;
+  sessionStorage.removeItem("webrtc_user");
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// STATE
+// ═══════════════════════════════════════════════════════════════════
+let myId         = "peer-" + Math.random().toString(36).slice(2, 9);
+let myName       = "Anonymous";
+let roomId       = null;
+let roomName     = null;
+let myRole       = null; // "host" | "participant" | "viewer"
+let isHost       = false;
+let localStream  = null;
+let micOn = true, camOn = true;
+let pollTimer    = null;
+let hostAwayTimer = null;
+
+const peerConns  = {};
+const peerNames  = {};
+const peerSlots  = {};
+const slotPeer   = {};
+let participantIds = [];
+let viewerIds    = [];
+
+let pendingJoinRequests      = {};
+let pendingJoinRequesterId   = null;
+let pendingJoinRequesterName = null;
+
+// ═══════════════════════════════════════════════════════════════════
+// DOM REFS
+// ═══════════════════════════════════════════════════════════════════
+const authScreen        = document.getElementById("authScreen");
+const lobbyScreen       = document.getElementById("lobbyScreen");
+const chatScreen        = document.getElementById("chatScreen");
+const statusDot         = document.getElementById("statusDot");
+const statusText        = document.getElementById("statusText");
+const statusPill        = document.getElementById("statusPill");
+
+const userBar           = document.getElementById("userBar");
+const userAvatarLetter  = document.getElementById("userAvatarLetter");
+const userBarName       = document.getElementById("userBarName");
+const btnLogout         = document.getElementById("btnLogout");
+
+const roomNameInput     = document.getElementById("roomNameInput");
+const topicInput        = document.getElementById("topicInput");
+const roomIdInput       = document.getElementById("roomIdInput");
+const btnCreate         = document.getElementById("btnCreate");
+const btnJoinById       = document.getElementById("btnJoinById");
+const btnRefreshRooms   = document.getElementById("btnRefreshRooms");
+const roomList          = document.getElementById("roomList");
+const roomsHint         = document.getElementById("roomsHint");
+
+const chatRoomName      = document.getElementById("chatRoomName");
+const chatRoomTopic     = document.getElementById("chatRoomTopic");
+const chatRoomId        = document.getElementById("chatRoomId");
+const myRoleBadge       = document.getElementById("myRoleBadge");
+const participantList   = document.getElementById("participantList");
+const participantCountBadge = document.getElementById("participantCountBadge");
+const logBody           = document.getElementById("logBody");
+const viewerBanner      = document.getElementById("viewerBanner");
+const hostActions       = document.getElementById("hostActions");
+
+const localVideo        = document.getElementById("localVideo");
+const localPlaceholder  = document.getElementById("localPlaceholder");
+
+const btnMic            = document.getElementById("btnMic");
+const btnCam            = document.getElementById("btnCam");
+const btnHangup         = document.getElementById("btnHangup");
+const btnScreen         = document.getElementById("btnScreen");
+const btnLeave          = document.getElementById("btnLeave");
+const btnRequestJoin    = document.getElementById("btnRequestJoin");
+const btnHostExit       = document.getElementById("btnHostExit");
+const btnHostDelete     = document.getElementById("btnHostDelete");
+
+const incomingNotif     = document.getElementById("incomingNotif");
+const incomingFrom      = document.getElementById("incomingFrom");
+const btnAccept         = document.getElementById("btnAccept");
+const btnDecline        = document.getElementById("btnDecline");
+
+const joinRequestNotif  = document.getElementById("joinRequestNotif");
+const joinRequestFrom   = document.getElementById("joinRequestFrom");
+const btnAllowJoin      = document.getElementById("btnAllowJoin");
+const btnDenyJoin       = document.getElementById("btnDenyJoin");
+
+const joinSentNotif     = document.getElementById("joinSentNotif");
+const hostAwayNotif     = document.getElementById("hostAwayNotif");
+
+// ═══════════════════════════════════════════════════════════════════
+// AUTH UI HELPERS
+// ═══════════════════════════════════════════════════════════════════
+function switchAuthTab(tab) {
+  document.getElementById("tabLogin").classList.toggle("active", tab === "login");
+  document.getElementById("tabRegister").classList.toggle("active", tab === "register");
+  document.getElementById("loginForm").style.display    = tab === "login"    ? "" : "none";
+  document.getElementById("registerForm").style.display = tab === "register" ? "" : "none";
+  clearAuthMessages();
+}
+
+function showAuthError(msg) {
+  const el = document.getElementById("authError");
+  el.textContent = msg; el.classList.add("show");
+  document.getElementById("authSuccess").classList.remove("show");
+}
+function showAuthSuccess(msg) {
+  const el = document.getElementById("authSuccess");
+  el.textContent = msg; el.classList.add("show");
+  document.getElementById("authError").classList.remove("show");
+}
+function clearAuthMessages() {
+  document.getElementById("authError").classList.remove("show");
+  document.getElementById("authSuccess").classList.remove("show");
+}
+
+function togglePw(inputId, btn) {
+  const el = document.getElementById(inputId);
+  if (el.type === "password") { el.type = "text"; btn.textContent = "🙈"; }
+  else                        { el.type = "password"; btn.textContent = "👁️"; }
+}
+
+function setLoadingBtn(btn, loading, label) {
+  btn.disabled = loading;
+  btn.innerHTML = loading ? `<span class="spinner"></span>${label}` : label;
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// AUTH ACTIONS
+// ═══════════════════════════════════════════════════════════════════
+async function doRegister() {
+  const displayName = document.getElementById("regDisplayName").value.trim();
+  const username    = document.getElementById("regUsername").value.trim();
+  const password    = document.getElementById("regPassword").value;
+  const confirm     = document.getElementById("regPasswordConfirm").value;
+
+  clearAuthMessages();
+
+  if (!username || !password) { showAuthError("Username and password are required."); return; }
+  if (password !== confirm)   { showAuthError("Passwords do not match.");             return; }
+  if (password.length < 6)   { showAuthError("Password must be at least 6 characters."); return; }
+  if (!/^[a-zA-Z0-9_]{3,20}$/.test(username)) {
+    showAuthError("Username must be 3-20 characters (letters, numbers, underscore).");
+    return;
+  }
+
+  const btn = document.getElementById("btnRegister");
+  const payload = {
+  type: "auth-register",
+  data: {username, password, displayName }
+  };
+  setLoadingBtn(btn, true, "Creating account…");
+  try {
+    const res  = await fetch(SIGNALING_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      redirect: "follow" // Apps Script often returns a 302 first
+    });
+    const json = await res.json();
+    if (!json.success) { showAuthError(json.error || "Registration failed."); return; }
+    showAuthSuccess("Account created! You can now sign in.");
+    setTimeout(() => switchAuthTab("login"), 1200);
+  } catch (e) {
+    showAuthError("Network error. Check your connection.");
+  } finally {
+    setLoadingBtn(btn, false, "Create Account");
+  }
+}
+
+async function doLogin() {
+  const username = document.getElementById("loginUsername").value.trim();
+  const password = document.getElementById("loginPassword").value;
+
+  clearAuthMessages();
+  if (!username || !password) { showAuthError("Please enter your username and password."); return; }
+
+  const btn = document.getElementById("btnLogin");
+  setLoadingBtn(btn, true, "Signing in…");
+  try {
+    const res  = await fetch(SIGNALING_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ type: "auth-login", username, password })
+    });
+    const json = await res.json();
+    if (!json.success) { showAuthError(json.error || "Login failed."); return; }
+
+    saveSession(json.user);
+    onLoggedIn(json.user);
+  } catch (e) {
+    showAuthError("Network error. Check your connection.");
+  } finally {
+    setLoadingBtn(btn, false, "Sign In");
+  }
+}
+
+function onLoggedIn(user) {
+  myName = user.displayName || user.username;
+  // Update header user bar
+  userAvatarLetter.textContent = myName[0].toUpperCase();
+  userBarName.textContent      = myName;
+  userBar.classList.add("show");
+  // Show lobby
+  showScreen("lobby");
+  loadRooms();
+  setStatus("Not connected", "Idle");
+  log(`Welcome, ${myName}!`, "success");
+}
+
+function doLogout() {
+  if (roomId) leaveRoom();
+  clearSession();
+  currentUser = null;
+  userBar.classList.remove("show");
+  showScreen("auth");
+  clearAuthMessages();
+  document.getElementById("loginUsername").value = "";
+  document.getElementById("loginPassword").value = "";
+}
+
+// Bind auth buttons
+document.getElementById("btnLogin").addEventListener("click",    doLogin);
+document.getElementById("btnRegister").addEventListener("click", doRegister);
+btnLogout.addEventListener("click", doLogout);
+
+// Enter key support
+document.getElementById("loginPassword").addEventListener("keydown",     e => { if(e.key==="Enter") doLogin(); });
+document.getElementById("regPasswordConfirm").addEventListener("keydown",e => { if(e.key==="Enter") doRegister(); });
+
+// ═══════════════════════════════════════════════════════════════════
+// SCREEN MANAGER
+// ═══════════════════════════════════════════════════════════════════
+function showScreen(name) {
+  authScreen.classList.toggle("active",  name === "auth");
+  lobbyScreen.classList.toggle("active", name === "lobby");
+  chatScreen.classList.toggle("active",  name === "chat");
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// UTILITIES
+// ═══════════════════════════════════════════════════════════════════
+function log(msg, type = "info") {
+  const entry = document.createElement("div");
+  entry.className = `log-entry ${type}`;
+  const t = new Date().toTimeString().slice(0, 8);
+  entry.innerHTML = `<span class="log-time">${t}</span><span class="log-msg">${msg}</span>`;
+  logBody.appendChild(entry);
+  logBody.scrollTop = logBody.scrollHeight;
+}
+
+function setStatus(label, state) {
+  statusText.textContent = label;
+  statusPill.textContent = state;
+  statusPill.className = "pill";
+  statusDot.className  = "status-dot";
+  if (state === "Connected") {
+    statusPill.classList.add("connected");
+    statusDot.classList.add("connected");
+  } else if (state === "Calling" || state === "Waiting") {
+    statusPill.classList.add("calling");
+    statusDot.classList.add("calling");
+  } else if (state === "Viewer") {
+    statusPill.classList.add("viewer");
+  }
+}
+
+function nextFreeSlot() {
+  for (let i = 1; i <= 3; i++) { if (!slotPeer[i]) return i; }
+  return null;
+}
+
+function escHtml(s) {
+  return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// SIGNALING
+// ═══════════════════════════════════════════════════════════════════
+async function signalSend(type, data, targetId = "") {
+  try {
+    await fetch(SIGNALING_URL, {
+      method: "POST",
+      mode: "no-cors",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ roomId, type, data, senderId: myId, targetId, senderName: myName })
+    });
+  } catch (e) { log(`Signal send error: ${e.message}`, "error"); }
+}
+
+async function signalPost(type, body) {
+  // Used for auth/room management where we need the response
+  const res  = await fetch(SIGNALING_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ type, ...body })
+  });
+  return res.json();
+}
+
+async function signalPoll(type, targetId = "") {
+  try {
+    let url = `${SIGNALING_URL}?roomId=${encodeURIComponent(roomId)}&type=${encodeURIComponent(type)}`;
+    if (targetId) url += `&targetId=${encodeURIComponent(targetId)}`;
+    const res  = await fetch(url);
+    const json = await res.json();
+    if (json.success) return json.messages || [];
+    return [];
+  } catch (e) { return []; }
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// ROOM LIST
+// ═══════════════════════════════════════════════════════════════════
+async function loadRooms() {
+  roomsHint.textContent = "Loading…";
+  roomList.innerHTML = `<div class="empty-state"><div class="big"><span class="spinner"></span></div></div>`;
+  try {
+    const res  = await fetch(`${SIGNALING_URL}?action=list-rooms`);
+    const json = await res.json();
+    if (!json.success) throw new Error(json.error);
+    renderRooms(json.rooms || []);
+  } catch (e) {
+    roomList.innerHTML = `<div class="empty-state"><div class="big">⚠️</div>Could not load rooms.<br>Check your signaling URL.</div>`;
+    roomsHint.textContent = "Error";
+  }
+}
+
+function renderRooms(rooms) {
+  roomsHint.textContent = `${rooms.length} active room${rooms.length !== 1 ? "s" : ""}`;
+  if (rooms.length === 0) {
+    roomList.innerHTML = `<div class="empty-state"><div class="big">🏠</div>No rooms yet.<br>Create one to get started!</div>`;
+    return;
+  }
+  roomList.innerHTML = "";
+  rooms.forEach(r => {
+    const open = r.participantCount < MAX_PARTICIPANTS;
+    const isAway = r.status === "away";
+    const div = document.createElement("div");
+    div.className = `room-item${r.isFull ? " full" : ""}`;
+    div.innerHTML = `
+      <div class="room-icon">${isAway ? "⏸" : r.isFull ? "🔴" : "🟢"}</div>
+      <div class="room-info">
+        <div class="room-name">${escHtml(r.roomName)}${isAway ? ' <span style="font-size:10px;color:var(--amber);">(host away)</span>' : ""}</div>
+        <div class="room-meta">Host: ${escHtml(r.hostName)} · ${r.participantCount} participant${r.participantCount!==1?"s":""} · ${r.viewerCount} viewer${r.viewerCount!==1?"s":""}</div>
+        ${r.topic ? `<div class="room-meta" style="color:var(--text);opacity:0.7;">${escHtml(r.topic)}</div>` : ""}
+      </div>
+      <div class="room-badges">
+        ${open ? `<span class="badge open">Open</span>` : `<span class="badge full">Full</span>`}
+        <span class="badge viewer">View</span>
+      </div>`;
+    div.addEventListener("click", () => joinFromList(r));
+    roomList.appendChild(div);
+  });
+}
+
+async function joinFromList(room) {
+  await enterRoom(room.roomId, room.roomName, room.topic || "", myName, "viewer");
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// MEDIA
+// ═══════════════════════════════════════════════════════════════════
+async function getLocalMedia() {
+  try {
+    localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+    localVideo.srcObject = localStream;
+    localPlaceholder.style.display = "none";
+    log("Camera & mic ready", "success");
+  } catch (e) {
+    try {
+      localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      log("Audio only (no camera)", "warn");
+    } catch (e2) {
+      localStream = new MediaStream();
+      log("No media access", "warn");
+    }
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// PEER CONNECTION (mesh)
+// ═══════════════════════════════════════════════════════════════════
+function createPC(peerId) {
+  const pc = new RTCPeerConnection(ICE_SERVERS);
+  peerConns[peerId] = pc;
+
+  if (localStream) {
+    localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+  }
+
+  pc.onicecandidate = async (e) => {
+    if (e.candidate) {
+      await signalSend("ice", { candidate: e.candidate.toJSON(), from: myId }, peerId);
+    }
+  };
+
+  pc.ontrack = (e) => {
+    const slot = peerSlots[peerId];
+    if (!slot) return;
+    const vid = document.getElementById(`slot${slot}Video`);
+    if (vid) {
+      vid.srcObject = e.streams[0];
+      document.getElementById(`slot${slot}`).classList.remove("empty");
+      document.getElementById(`slot${slot}`).querySelector(".video-placeholder").style.display = "none";
+      document.getElementById(`slot${slot}Label`).style.display = "";
+      document.getElementById(`slot${slot}Label`).textContent = peerNames[peerId] || "Peer";
+      log(`Stream from ${peerNames[peerId] || peerId}`, "success");
+    }
+  };
+
+  pc.onconnectionstatechange = () => {
+    log(`[${peerNames[peerId] || peerId}] ${pc.connectionState}`);
+    if (["failed","disconnected","closed"].includes(pc.connectionState)) {
+      removePeer(peerId);
+    }
+  };
+
+  return pc;
+}
+
+async function offerTo(peerId) {
+  const pc    = createPC(peerId);
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  await signalSend("offer", { sdp: offer.sdp, type: offer.type, from: myId, fromName: myName }, peerId);
+  log(`Offer → ${peerNames[peerId] || peerId}`);
+}
+
+async function handleOffer(msg) {
+  const { from, fromName, sdp, type: sdpType } = msg.data;
+  const senderId = msg.senderId || from;
+  peerNames[senderId] = fromName || msg.senderName || "Peer";
+
+  const slot = nextFreeSlot();
+  if (!slot) { log("No slot for peer, room may be full", "warn"); return; }
+  peerSlots[senderId] = slot;
+  slotPeer[slot] = senderId;
+  ensureVideoElement(slot);
+
+  const pc = createPC(senderId);
+  await pc.setRemoteDescription(new RTCSessionDescription({ sdp, type: sdpType }));
+  const answer = await pc.createAnswer();
+  await pc.setLocalDescription(answer);
+  await signalSend("answer", { sdp: answer.sdp, type: answer.type, from: myId, fromName: myName }, senderId);
+  log(`Answer → ${peerNames[senderId]}`);
+
+  addParticipantToList(senderId, peerNames[senderId], "participant");
+  updateCounts();
+}
+
+async function handleAnswer(msg) {
+  const { from, sdp, type: sdpType } = msg.data;
+  const senderId = msg.senderId || from;
+  const pc = peerConns[senderId];
+  if (!pc) return;
+  if (pc.signalingState === "have-local-offer") {
+    await pc.setRemoteDescription(new RTCSessionDescription({ sdp, type: sdpType }));
+    log(`Answer ← ${peerNames[senderId] || senderId}`, "success");
+  }
+}
+
+async function handleIce(msg) {
+  const { candidate, from } = msg.data;
+  const senderId = msg.senderId || from;
+  const pc = peerConns[senderId];
+  if (!pc || !pc.remoteDescription) return;
+  try { await pc.addIceCandidate(new RTCIceCandidate(candidate)); } catch (_) {}
+}
+
+function removePeer(peerId) {
+  if (peerConns[peerId]) { peerConns[peerId].close(); delete peerConns[peerId]; }
+  const slot = peerSlots[peerId];
+  if (slot) { resetSlot(slot); delete slotPeer[slot]; delete peerSlots[peerId]; }
+  delete peerNames[peerId];
+  participantIds = participantIds.filter(id => id !== peerId);
+  viewerIds      = viewerIds.filter(id => id !== peerId);
+  document.getElementById(`participant-${CSS.escape(peerId)}`)?.remove();
+  log(`${peerId} left`, "warn");
+  updateCounts();
+}
+
+function ensureVideoElement(slot) {
+  const wrap = document.getElementById(`slot${slot}`);
+  if (!wrap) return;
+  if (!document.getElementById(`slot${slot}Video`)) {
+    const v = document.createElement("video");
+    v.id = `slot${slot}Video`;
+    v.autoplay = true; v.playsinline = true;
+    wrap.prepend(v);
+  }
+}
+
+function resetSlot(slot) {
+  const wrap = document.getElementById(`slot${slot}`);
+  if (!wrap) return;
+  wrap.classList.add("empty");
+  const vid = document.getElementById(`slot${slot}Video`);
+  if (vid) { vid.srcObject = null; }
+  wrap.querySelector(".video-placeholder").style.display = "";
+  const lbl = document.getElementById(`slot${slot}Label`);
+  if (lbl) { lbl.style.display = "none"; lbl.textContent = ""; }
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// PARTICIPANT LIST UI
+// ═══════════════════════════════════════════════════════════════════
+function addParticipantToList(id, name, role) {
+  if (document.getElementById(`participant-${id}`)) return;
+  const item = document.createElement("div");
+  item.className = "participant-item";
+  item.id = `participant-${id}`;
+  const roleColors = {
+    host:        "background:rgba(168,85,247,0.15);color:#a855f7;border:1px solid rgba(168,85,247,0.4);",
+    participant: "background:rgba(34,197,94,0.12);color:#22c55e;border:1px solid rgba(34,197,94,0.3);",
+    viewer:      "background:rgba(245,158,11,0.12);color:#f59e0b;border:1px solid rgba(245,158,11,0.3);"
+  };
+  item.innerHTML = `
+    <div class="p-avatar">${(name||"?")[0].toUpperCase()}</div>
+    <span class="p-name">${escHtml(name)}</span>
+    <span class="p-badge" style="${roleColors[role]||""}">${role}</span>`;
+  participantList.appendChild(item);
+}
+
+function updateCounts() {
+  const pCount = Object.keys(peerConns).length + 1;
+  participantCountBadge.textContent = `${Math.min(pCount, MAX_PARTICIPANTS)} / ${MAX_PARTICIPANTS}`;
+  signalSend("room-update", { participantCount: participantIds.length, viewerCount: viewerIds.length });
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// ENTER ROOM (common path)
+// ═══════════════════════════════════════════════════════════════════
+async function enterRoom(rid, rName, topic, displayName, initialRole) {
+  roomId   = rid;
+  roomName = rName;
+  myName   = displayName || "Anonymous";
+  myRole   = initialRole;
+
+  chatRoomName.textContent  = rName || rid;
+  chatRoomId.textContent    = rid;
+  chatRoomTopic.textContent = topic || "";
+  setRoleBadge(initialRole);
+  showScreen("chat");
+  setStatus("Joining…", "Calling");
+
+  // Show host controls only for host
+  hostActions.classList.toggle("show", initialRole === "host");
+
+  if (initialRole !== "viewer") {
+    await getLocalMedia();
+  }
+
+  addParticipantToList(myId, myName + " (you)", initialRole);
+
+  if (initialRole === "host") {
+    await signalPost("room-create", { roomId: rid, data: { roomName: rName, hostId: myId, hostName: myName, topic } });
+    await signalPost("host-enter",  { roomId: rid });
+    participantIds = [myId];
+    setStatus("Hosting room", "Connected");
+    isHost = true;
+    startPolling();
+  } else if (initialRole === "viewer") {
+    viewerBanner.classList.add("show");
+    viewerIds.push(myId);
+    await signalSend("viewer-joined", { viewerId: myId, viewerName: myName });
+    setStatus("Watching as viewer", "Viewer");
+    startPolling();
+  } else {
+    await signalSend("participant-joined", { peerId: myId, peerName: myName });
+    participantIds.push(myId);
+    setStatus("Joined room", "Connected");
+    startPolling();
+  }
+
+  log(`Entered room "${rName}" as ${initialRole}`, "success");
+}
+
+function setRoleBadge(role) {
+  myRoleBadge.textContent = role;
+  myRoleBadge.className   = `role-badge ${role}`;
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// HOST — STEP AWAY / RE-ENTER / DELETE
+// ═══════════════════════════════════════════════════════════════════
+btnHostExit.addEventListener("click", async () => {
+  if (!isHost || !roomId) return;
+  if (!confirm("Step away from the room? Participants will stay connected. You can return anytime.")) return;
+
+  try {
+    await signalPost("host-exit", { roomId });
+    await signalSend("host-away", { hostId: myId, hostName: myName }); // notify participants
+    log("You stepped away from the room.", "warn");
+    setStatus("Host away", "Calling");
+    btnHostExit.textContent  = "▶ Re-enter Room";
+    btnHostExit.removeEventListener("click", arguments.callee);
+    btnHostExit.addEventListener("click", doHostReEnter);
+  } catch (e) {
+    log("Could not update room status: " + e.message, "error");
+  }
+});
+
+async function doHostReEnter() {
+  if (!isHost || !roomId) return;
+  try {
+    await signalPost("host-enter", { roomId });
+    await signalSend("host-returned", { hostId: myId, hostName: myName });
+    log("You re-entered the room.", "success");
+    setStatus("Hosting room", "Connected");
+    btnHostExit.textContent = "⏸ Step Away";
+    btnHostExit.removeEventListener("click", doHostReEnter);
+    btnHostExit.addEventListener("click", hostExitHandler);
+  } catch (e) {
+    log("Could not update room status: " + e.message, "error");
+  }
+}
+
+// Keep a named reference so we can remove/re-add
+const hostExitHandler = btnHostExit.onclick;
+
+btnHostDelete.addEventListener("click", async () => {
+  if (!isHost || !roomId) return;
+  if (!confirm("Delete this room permanently? All participants will be disconnected.")) return;
+
+  try {
+    await signalPost("room-delete", { roomId, data: { hostId: myId } });
+    await signalSend("room-closed", { hostId: myId, reason: "Host deleted the room" });
+    log("Room deleted.", "warn");
+  } catch (e) {
+    log("Delete error: " + e.message, "error");
+  } finally {
+    await leaveRoomCleanup(false /* don't re-send room-close */);
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════════
+// POLLING LOOP
+// ═══════════════════════════════════════════════════════════════════
+function startPolling() {
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(doPoll, POLL_INTERVAL);
+}
+
+async function doPoll() {
+  if (!roomId) return;
+
+  const offers  = await signalPoll("offer",  myId);
+  for (const m of offers)  await handleOffer(m);
+
+  const answers = await signalPoll("answer", myId);
+  for (const m of answers) await handleAnswer(m);
+
+  const ices    = await signalPoll("ice",    myId);
+  for (const m of ices)    await handleIce(m);
+
+  // ── Host: new participants ───────────────────────────────────
+  if (isHost) {
+    const joins = await signalPoll("participant-joined");
+    for (const m of joins) {
+      const { peerId, peerName } = m.data;
+      if (peerId === myId) continue;
+      if (participantIds.length >= MAX_PARTICIPANTS) {
+        log(`${peerName} tried to join but room is full`, "warn");
+        await signalSend("join-denied", { reason: "Room is full" }, peerId);
+        continue;
+      }
+      peerNames[peerId] = peerName;
+      const slot = nextFreeSlot();
+      if (!slot) continue;
+      peerSlots[peerId] = slot;
+      slotPeer[slot]    = peerId;
+      ensureVideoElement(slot);
+      participantIds.push(peerId);
+      addParticipantToList(peerId, peerName, "participant");
+      await offerTo(peerId);
+      updateCounts();
+      for (const existingId of Object.keys(peerConns)) {
+        if (existingId === peerId) continue;
+        await signalSend("peer-announce", { peerId, peerName }, existingId);
+      }
+    }
+
+    // ── Viewer join requests ──────────────────────────────────
+    const reqs = await signalPoll("request-join");
+    for (const m of reqs) {
+      const { requesterId, requesterName } = m.data;
+      if (requesterId === myId) continue;
+      pendingJoinRequesterId   = requesterId;
+      pendingJoinRequesterName = requesterName;
+      joinRequestFrom.textContent = `${requesterName} wants to join the video call`;
+      joinRequestNotif.classList.add("show");
+    }
+
+    // ── Viewer presence ───────────────────────────────────────
+    const viewerJoins = await signalPoll("viewer-joined");
+    for (const m of viewerJoins) {
+      const { viewerId, viewerName } = m.data;
+      if (viewerId === myId) continue;
+      if (!viewerIds.includes(viewerId)) {
+        viewerIds.push(viewerId);
+        addParticipantToList(viewerId, viewerName, "viewer");
+        updateCounts();
+        log(`${viewerName} joined as viewer`);
+      }
+    }
+  }
+
+  // ── Non-host: peer-announce ───────────────────────────────────
+  const announces = await signalPoll("peer-announce", myId);
+  for (const m of announces) {
+    const { peerId, peerName } = m.data;
+    if (peerId === myId) continue;
+    peerNames[peerId] = peerName;
+    const slot = nextFreeSlot();
+    if (!slot) continue;
+    peerSlots[peerId] = slot;
+    slotPeer[slot]    = peerId;
+    ensureVideoElement(slot);
+    addParticipantToList(peerId, peerName, "participant");
+    await offerTo(peerId);
+  }
+
+  // ── Viewer: join approved / denied ───────────────────────────
+  if (myRole === "viewer") {
+    const approved = await signalPoll("join-approved", myId);
+    for (const m of approved) {
+      joinSentNotif.classList.remove("show");
+      log("Join request approved! Getting media…", "success");
+      myRole = "participant";
+      setRoleBadge("participant");
+      viewerBanner.classList.remove("show");
+      viewerIds      = viewerIds.filter(id => id !== myId);
+      participantIds.push(myId);
+      await getLocalMedia();
+      await signalSend("participant-joined", { peerId: myId, peerName: myName });
+      setStatus("Joined as participant", "Connected");
+    }
+
+    const denied = await signalPoll("join-denied", myId);
+    for (const m of denied) {
+      joinSentNotif.classList.remove("show");
+      log(`Join request denied: ${m.data.reason || "No reason given"}`, "warn");
+    }
+  }
+
+  // ── All peers: host-away / host-returned / room-closed ────────
+  const hostAways = await signalPoll("host-away");
+  for (const m of hostAways) {
+    if (!isHost) {
+      hostAwayNotif.classList.add("show");
+      if (hostAwayTimer) clearTimeout(hostAwayTimer);
+      hostAwayTimer = setTimeout(() => hostAwayNotif.classList.remove("show"), 8000);
+      log("Host stepped away from the room", "warn");
+    }
+  }
+
+  const hostReturns = await signalPoll("host-returned");
+  for (const m of hostReturns) {
+    if (!isHost) {
+      hostAwayNotif.classList.remove("show");
+      log("Host returned to the room", "success");
+    }
+  }
+
+  const roomClosed = await signalPoll("room-closed");
+  for (const m of roomClosed) {
+    if (!isHost) {
+      log("The host deleted this room. You will be disconnected.", "error");
+      setTimeout(() => leaveRoomCleanup(false), 1500);
+    }
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// HOST ALLOW / DENY
+// ═══════════════════════════════════════════════════════════════════
+btnAllowJoin.addEventListener("click", async () => {
+  joinRequestNotif.classList.remove("show");
+  if (!pendingJoinRequesterId) return;
+  if (participantIds.length >= MAX_PARTICIPANTS) {
+    await signalSend("join-denied", { reason: "Room is now full" }, pendingJoinRequesterId);
+    log("Join denied — room is full", "warn");
+    return;
+  }
+  await signalSend("join-approved", { approved: true }, pendingJoinRequesterId);
+  log(`Approved ${pendingJoinRequesterName}'s join request`, "success");
+  pendingJoinRequesterId = pendingJoinRequesterName = null;
+});
+
+btnDenyJoin.addEventListener("click", async () => {
+  joinRequestNotif.classList.remove("show");
+  if (!pendingJoinRequesterId) return;
+  await signalSend("join-denied", { reason: "Host declined" }, pendingJoinRequesterId);
+  log(`Denied ${pendingJoinRequesterName}'s join request`);
+  pendingJoinRequesterId = pendingJoinRequesterName = null;
+});
+
+// ═══════════════════════════════════════════════════════════════════
+// VIEWER REQUEST TO JOIN
+// ═══════════════════════════════════════════════════════════════════
+btnRequestJoin.addEventListener("click", async () => {
+  await signalSend("request-join", { requesterId: myId, requesterName: myName });
+  joinSentNotif.classList.add("show");
+  btnRequestJoin.disabled     = true;
+  btnRequestJoin.textContent  = "Request Sent…";
+  log("Join request sent to host");
+  setTimeout(() => {
+    joinSentNotif.classList.remove("show");
+    btnRequestJoin.disabled    = false;
+    btnRequestJoin.textContent = "Request to Join";
+  }, 30000);
+});
+
+// ═══════════════════════════════════════════════════════════════════
+// MEDIA CONTROLS
+// ═══════════════════════════════════════════════════════════════════
+btnMic.addEventListener("click", () => {
+  if (!localStream) return;
+  micOn = !micOn;
+  localStream.getAudioTracks().forEach(t => t.enabled = micOn);
+  btnMic.classList.toggle("active", !micOn);
+  btnMic.textContent = micOn ? "🎙️" : "🔇";
+  log(`Mic ${micOn ? "on" : "muted"}`);
+});
+
+btnCam.addEventListener("click", () => {
+  if (!localStream) return;
+  camOn = !camOn;
+  localStream.getVideoTracks().forEach(t => t.enabled = camOn);
+  btnCam.classList.toggle("active", !camOn);
+  btnCam.textContent = camOn ? "📷" : "🚫";
+  localPlaceholder.style.display = camOn ? "none" : "flex";
+  log(`Camera ${camOn ? "on" : "off"}`);
+});
+
+btnScreen.addEventListener("click", async () => {
+  try {
+    const ss    = await navigator.mediaDevices.getDisplayMedia({ video: true });
+    const track = ss.getVideoTracks()[0];
+    Object.values(peerConns).forEach(pc => {
+      const sender = pc.getSenders().find(s => s.track?.kind === "video");
+      if (sender) sender.replaceTrack(track);
+    });
+    localVideo.srcObject = ss;
+    localPlaceholder.style.display = "none";
+    log("Screen sharing", "success");
+    track.onended = () => {
+      if (localStream) {
+        Object.values(peerConns).forEach(pc => {
+          const sender   = pc.getSenders().find(s => s.track?.kind === "video");
+          const camTrack = localStream.getVideoTracks()[0];
+          if (sender && camTrack) sender.replaceTrack(camTrack);
+        });
+        localVideo.srcObject = localStream;
+        log("Screen share ended");
+      }
+    };
+  } catch (e) { log(`Screen share: ${e.message}`, "error"); }
+});
+
+// ═══════════════════════════════════════════════════════════════════
+// LEAVE / CLEANUP
+// ═══════════════════════════════════════════════════════════════════
+async function leaveRoomCleanup(sendClose = true) {
+  clearInterval(pollTimer); pollTimer = null;
+  if (hostAwayTimer) { clearTimeout(hostAwayTimer); hostAwayTimer = null; }
+
+  if (sendClose) {
+    await signalSend("room-update", {
+      participantCount: Math.max(0, participantIds.length - 1),
+      viewerCount: viewerIds.length
+    });
+    if (isHost && Object.keys(peerConns).length === 0) {
+      await signalPost("host-exit", { roomId });
+    }
+  }
+
+  Object.values(peerConns).forEach(pc => pc.close());
+  Object.keys(peerConns).forEach(k => delete peerConns[k]);
+  Object.keys(peerNames).forEach(k => delete peerNames[k]);
+  Object.keys(peerSlots).forEach(k => delete peerSlots[k]);
+  Object.keys(slotPeer).forEach(k  => delete slotPeer[k]);
+
+  if (localStream) { localStream.getTracks().forEach(t => t.stop()); localStream = null; }
+  localVideo.srcObject = null;
+  for (let i = 1; i <= 3; i++) resetSlot(i);
+  participantList.innerHTML = "";
+
+  viewerBanner.classList.remove("show");
+  joinSentNotif.classList.remove("show");
+  joinRequestNotif.classList.remove("show");
+  hostAwayNotif.classList.remove("show");
+  hostActions.classList.remove("show");
+
+  roomId = null; roomName = null; myRole = null; isHost = false;
+  participantIds = []; viewerIds = [];
+  setStatus("Not connected", "Idle");
+  showScreen("lobby");
+  loadRooms();
+  log("Left room");
+}
+
+async function leaveRoom() { await leaveRoomCleanup(true); }
+
+btnLeave.addEventListener("click",  leaveRoom);
+btnHangup.addEventListener("click", leaveRoom);
+btnAccept.addEventListener("click",  () => incomingNotif.classList.remove("show"));
+btnDecline.addEventListener("click", () => incomingNotif.classList.remove("show"));
+
+// ═══════════════════════════════════════════════════════════════════
+// LOBBY ACTIONS
+// ═══════════════════════════════════════════════════════════════════
+btnCreate.addEventListener("click", async () => {
+  if (!currentUser) { alert("Please log in first."); return; }
+  const rName = roomNameInput.value.trim() || "Room " + Math.random().toString(36).slice(2, 6).toUpperCase();
+  const rId   = "room-" + Math.random().toString(36).slice(2, 9);
+  const topic = topicInput.value.trim();
+  await enterRoom(rId, rName, topic, myName, "host");
+});
+
+btnJoinById.addEventListener("click", async () => {
+  if (!currentUser) { alert("Please log in first."); return; }
+  const id = roomIdInput.value.trim();
+  if (!id) { alert("Please enter a Room ID."); return; }
+  try {
+    const res  = await fetch(`${SIGNALING_URL}?action=room-info&roomId=${encodeURIComponent(id)}`);
+    const json = await res.json();
+    if (!json.success) { log("Room not found", "error"); return; }
+    const room = json.room;
+    await enterRoom(id, room.roomName, room.topic, myName, "viewer");
+  } catch (e) {
+    await enterRoom(id, id, "", myName, "viewer");
+  }
+});
+
+btnRefreshRooms.addEventListener("click", loadRooms);
+
+// ═══════════════════════════════════════════════════════════════════
+// INIT
+// ═══════════════════════════════════════════════════════════════════
+loadSession();
+if (currentUser) {
+  onLoggedIn(currentUser);
+} else {
+  showScreen("auth");
+}
+setStatus("Not connected", "Idle");
+</script>
+</body>
+</html>

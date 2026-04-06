@@ -1,0 +1,623 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>WebRTC Group Chat</title>
+  <style>
+    :root {
+      --bg: #121212; --surface: #1e1e1e; --surface-hover: #2a2a2a;
+      --primary: #4f8cff; --primary-hover: #3a75e0; --danger: #ef4444;
+      --success: #22c55e; --text: #e0e0e0; --text-muted: #888;
+      --radius: 8px; --shadow: 0 4px 12px rgba(0,0,0,0.4);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
+    body { background: var(--bg); color: var(--text); min-height: 100vh; display: flex; flex-direction: column; align-items: center; padding: 20px; }
+    h1, h2, h3 { font-weight: 500; margin-bottom: 12px; }
+    .container { width: 100%; max-width: 800px; background: var(--surface); border-radius: var(--radius); padding: 24px; box-shadow: var(--shadow); }
+    .hidden { display: none !important; }
+    .flex { display: flex; gap: 10px; align-items: center; }
+    .flex-col { flex-direction: column; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+    button, input, select { padding: 10px 14px; border-radius: var(--radius); border: 1px solid #333; background: #2a2a2a; color: var(--text); font-size: 14px; outline: none; transition: 0.2s; }
+    button { cursor: pointer; background: var(--primary); border: none; font-weight: 500; }
+    button:hover:not(:disabled) { background: var(--primary-hover); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.danger { background: var(--danger); }
+    button.secondary { background: #444; }
+    input:focus { border-color: var(--primary); }
+    .status-bar { background: #222; padding: 8px 12px; border-radius: var(--radius); font-size: 13px; margin: 10px 0; display: flex; justify-content: space-between; align-items: center; }
+    .badge { background: #333; padding: 2px 6px; border-radius: 4px; font-size: 11px; }
+    .badge.full { background: var(--danger); }
+    .modal-overlay { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.7); display: flex; justify-content: center; align-items: center; z-index: 100; }
+    .modal { background: var(--surface); padding: 20px; border-radius: var(--radius); width: 90%; max-width: 400px; box-shadow: var(--shadow); }
+    .modal h3 { margin-top: 0; }
+    .modal-actions { display: flex; gap: 10px; margin-top: 15px; justify-content: flex-end; }
+    .log-box { background: #0a0a0a; padding: 10px; border-radius: var(--radius); font-family: monospace; font-size: 12px; max-height: 150px; overflow-y: auto; margin-top: 10px; border: 1px solid #333; }
+    .log-entry { margin-bottom: 4px; border-bottom: 1px solid #222; padding-bottom: 2px; }
+    .log-entry.info { color: var(--success); }
+    .log-entry.warn { color: #f59e0b; }
+    .log-entry.error { color: var(--danger); }
+    .peer-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin: 10px 0; }
+    .peer-card { background: #2a2a2a; padding: 10px; border-radius: var(--radius); text-align: center; position: relative; }
+    .peer-card video { width: 100%; border-radius: var(--radius); background: #000; max-height: 150px; object-fit: cover; }
+    .peer-label { position: absolute; bottom: 5px; left: 5px; background: rgba(0,0,0,0.6); padding: 2px 6px; border-radius: 4px; font-size: 11px; }
+    .controls { display: flex; justify-content: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+    .controls button { width: 40px; height: 40px; padding: 0; display: flex; align-items: center; justify-content: center; font-size: 18px; }
+    .controls button.active { background: var(--success); color: #000; }
+    .controls button.muted { background: var(--danger); }
+    .room-card { background: #252525; padding: 10px; border-radius: var(--radius); margin-bottom: 8px; cursor: pointer; border: 1px solid transparent; transition: 0.2s; }
+    .room-card:hover { border-color: var(--primary); background: #2a2a2a; }
+    .room-meta { font-size: 12px; color: var(--text-muted); margin-top: 4px; }
+    #toast { position: fixed; bottom: 20px; right: 20px; background: var(--surface); padding: 10px 16px; border-radius: var(--radius); border-left: 4px solid var(--primary); box-shadow: var(--shadow); opacity: 0; transition: 0.3s; z-index: 200; }
+    #toast.show { opacity: 1; transform: translateY(-5px); }
+  </style>
+</head>
+<body>
+
+<div class="container" id="app">
+  <!-- Auth Screen -->
+  <section id="auth-screen">
+    <h2>📡 WebRTC Group Chat</h2>
+    <p style="color:var(--text-muted); margin-bottom:15px;">Sign in to create and join rooms</p>
+    <div class="tabs" style="margin-bottom:15px; border-bottom:1px solid #333; padding-bottom:5px;">
+      <button id="tab-login" class="secondary" onclick="UI.toggleAuth('login')">Sign In</button>
+      <button id="tab-register" onclick="UI.toggleAuth('register')">Register</button>
+    </div>
+    <form id="auth-form" class="flex-col">
+      <input type="text" id="auth-display" placeholder="Display Name" class="hidden">
+      <input type="text" id="auth-username" placeholder="Username (3-20 chars, letters/numbers/_)" required>
+      <div class="flex">
+        <input type="password" id="auth-password" placeholder="Password (min 6 chars)" required style="flex:1">
+        <button type="button" class="secondary" onclick="UI.togglePassword('auth-password')">👁️</button>
+      </div>
+      <div class="flex hidden" id="confirm-pass-row">
+        <input type="password" id="auth-confirm" placeholder="Confirm Password" style="flex:1">
+        <button type="button" class="secondary" onclick="UI.togglePassword('auth-confirm')">👁️</button>
+      </div>
+      <button type="submit" id="auth-submit" style="margin-top:10px;">Sign In</button>
+    </form>
+  </section>
+
+  <!-- Lobby Screen -->
+  <section id="lobby-screen" class="hidden">
+    <div class="status-bar">
+      <span>Welcome, <strong id="user-display"></strong></span>
+      <button class="secondary" onclick="Auth.logout()">👤 Sign out</button>
+    </div>
+    <h3>Create a Room</h3>
+    <form id="create-room-form" class="flex-col">
+      <input type="text" id="room-name" placeholder="Room Name" required>
+      <input type="text" id="room-topic" placeholder="Topic (optional)">
+      <button type="submit">🎙️ Create & Host Room</button>
+    </form>
+
+    <h3 style="margin-top:15px;">Browse Rooms</h3>
+    <div id="rooms-list">Loading rooms…</div>
+    <button class="secondary" onclick="Room.list()" style="margin-top:5px;">⟳ Refresh</button>
+
+    <h3 style="margin-top:15px;">Join by Room ID</h3>
+    <div class="flex">
+      <input type="text" id="join-room-id" placeholder="Room ID" style="flex:1">
+      <button onclick="Room.join(document.getElementById('join-room-id').value)">Join Room</button>
+    </div>
+  </section>
+
+  <!-- Room Screen -->
+  <section id="room-screen" class="hidden">
+    <div class="status-bar">
+      <span id="room-title">Room</span>
+      <span class="flex">
+        <span id="room-participants">0 / 4</span>
+        <span id="room-status" class="badge">Active</span>
+      </span>
+    </div>
+
+    <div class="peer-grid" id="peer-grid">
+      <div class="peer-card">
+        <div style="height:150px; background:#000; display:flex; align-items:center; justify-content:center; color:#555; border-radius:var(--radius);">📷 Camera off</div>
+        <div class="peer-label">You 🙂</div>
+      </div>
+      <div class="peer-card" id="peer-wait-1"><div style="height:150px; background:#000; display:flex; align-items:center; justify-content:center; color:#555; border-radius:var(--radius);">👤 Waiting…</div></div>
+      <div class="peer-card" id="peer-wait-2"><div style="height:150px; background:#000; display:flex; align-items:center; justify-content:center; color:#555; border-radius:var(--radius);">👤 Waiting…</div></div>
+      <div class="peer-card" id="peer-wait-3"><div style="height:150px; background:#000; display:flex; align-items:center; justify-content:center; color:#555; border-radius:var(--radius);">👤 Waiting…</div></div>
+    </div>
+
+    <div class="controls">
+      <button id="btn-mic" onclick="WebRTC.toggleMedia('audio')" title="Toggle Mic">🎙️</button>
+      <button id="btn-cam" onclick="WebRTC.toggleMedia('video')" title="Toggle Camera">📷</button>
+      <button id="btn-screen" onclick="WebRTC.shareScreen()" title="Share Screen">🖥️</button>
+      <button class="secondary" onclick="Room.stepAway()" title="Step Away">⏸</button>
+      <button class="danger" id="btn-delete" onclick="Room.delete()">🗑</button>
+      <button class="secondary" onclick="Room.leave()">Leave</button>
+    </div>
+
+    <div class="status-bar" style="margin-top:15px;">
+      <span id="viewer-status" class="hidden">👁️ You are watching as a viewer</span>
+      <span id="host-away-status" class="hidden">⏸ Host Stepped Away</span>
+      <button id="btn-request-join" class="hidden" onclick="WebRTC.sendJoinRequest()">Request to Join</button>
+    </div>
+
+    <div class="log-box" id="log-box">
+      <div class="log-entry info">Not connected. Idle</div>
+    </div>
+  </section>
+</div>
+
+<!-- Modals -->
+<div id="modal-incoming" class="modal-overlay hidden">
+  <div class="modal">
+    <h3>📞 Incoming Connection</h3>
+    <p id="modal-incoming-text">Someone wants to join</p>
+    <div class="modal-actions">
+      <button class="secondary" onclick="Modal.close('modal-incoming')">Decline</button>
+      <button onclick="Modal.acceptIncoming()">Accept</button>
+    </div>
+  </div>
+</div>
+
+<div id="modal-join-req" class="modal-overlay hidden">
+  <div class="modal">
+    <h3>🙋 Join Request</h3>
+    <p id="modal-join-req-text">A viewer wants to join the call</p>
+    <div class="modal-actions">
+      <button class="secondary" onclick="Modal.denyJoin()">Deny</button>
+      <button onclick="Modal.allowJoin()">Allow</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+/**
+ * 📡 CONFIGURATION & API CLIENT
+ * Integrated with provided Google Apps Script backend
+ */
+const CONFIG = {
+  API_URL: 'https://script.google.com/macros/s/AKfycbxTqE2wDUh20h60mrc2Yh52cH4IhNIgSUSQsJWLc9QReVr7rKZAlVF4JhiLqkTLPxny/exec',
+  POLL_INTERVAL: 5000, // 5s to respect Apps Script quotas
+  MAX_PEERS: 4,
+  SIGNAL_TYPE: 'signal' // Must match backend type used in handleSignalingPoll
+};
+
+const State = {
+  user: JSON.parse(localStorage.getItem('webrtc_user')) || null,
+  room: null,
+  peers: new Map(), // userId -> { connection, stream, dataChannel }
+  isHost: false,
+  isViewer: false,
+  localStream: null,
+  pollTimer: null,
+  iceQueue: {} // { peerId: [candidates] }
+};
+
+// API Wrapper
+// Replace your existing api() and signal() functions with these:
+
+async function api(method, params = {}, body = {}) {
+  const url = new URL(CONFIG.API_URL);
+  if (method === 'GET') {
+    Object.entries(params).forEach(([k, v]) => url.searchParams.append(k, v));
+  }
+  
+  // 🛡️ Apps Script CORS workaround: use text/plain to avoid OPTIONS preflight
+  const headers = method === 'POST' ? { 'Content-Type': 'text/plain' } : {};
+  const payload = method === 'POST' ? JSON.stringify({ type: body.type || 'default', ...body }) : undefined;
+
+  try {
+    const res = await fetch(url, { method, headers, body: payload });
+    const text = await res.text();
+    
+    // Apps Script sometimes returns HTML error pages on failure
+    let data;
+    try { data = JSON.parse(text); } catch { throw new Error(`Server returned non-JSON: ${text.slice(0, 150)}`); }
+    
+    if (!data.success) throw new Error(data.error || 'API Error');
+    return data;
+  } catch (err) {
+    UI.log(`API ${method} failed: ${err.message}`, 'error');
+    throw err;
+  }
+}
+
+async function signal(roomId, action, data, targetId = '') {
+  return api('POST', {}, {
+    type: CONFIG.SIGNAL_TYPE,
+    roomId,
+    senderId: State.user.userId,
+    senderName: State.user.displayName,
+    targetId,
+    data: { action, ...data } // 🔧 Fixed missing "data:" key
+  });
+}
+
+/**
+ * 🔐 AUTH MODULE
+ */
+const Auth = {
+  init() {
+    if (State.user) {
+      UI.show('lobby-screen');
+      Room.list();
+    }
+    document.getElementById('auth-form').onsubmit = async (e) => {
+      e.preventDefault();
+      const isRegister = document.getElementById('confirm-pass-row').classList.contains('hidden') === false;
+      const username = document.getElementById('auth-username').value;
+      const password = document.getElementById('auth-password').value;
+      const confirm = document.getElementById('auth-confirm').value;
+      const display = document.getElementById('auth-display').value || username;
+
+      if (isRegister && password !== confirm) return UI.toast('Passwords do not match', 'error');
+      
+      try {
+        const type = isRegister ? 'auth-register' : 'auth-login';
+        const payload = isRegister ? { type, data: { username, password, displayName: display } } : { type, data: { username, password } };
+        const res = await api('POST', {}, payload);
+        
+        State.user = res.user || { username, displayName: display };
+        localStorage.setItem('webrtc_user', JSON.stringify(State.user));
+        document.getElementById('user-display').textContent = State.user.displayName;
+        UI.show('lobby-screen');
+        UI.toast('Authenticated successfully');
+        Room.list();
+      } catch (err) {
+        UI.toast(err.message, 'error');
+      }
+    };
+  },
+  toggleAuth(mode) {
+    const isReg = mode === 'register';
+    document.getElementById('tab-login').className = isReg ? 'secondary' : '';
+    document.getElementById('tab-register').className = isReg ? '' : 'secondary';
+    document.getElementById('auth-display').classList.toggle('hidden', !isReg);
+    document.getElementById('confirm-pass-row').classList.toggle('hidden', !isReg);
+    document.getElementById('auth-submit').textContent = isReg ? 'Create Account' : 'Sign In';
+  },
+  togglePassword(id) {
+    const el = document.getElementById(id);
+    el.type = el.type === 'password' ? 'text' : 'password';
+  },
+  logout() {
+    localStorage.removeItem('webrtc_user');
+    location.reload();
+  }
+};
+
+/**
+ * 🏠 ROOM MODULE
+ */
+const Room = {
+  async create() {
+    const name = document.getElementById('room-name').value || `${State.user.displayName}'s Room`;
+    const topic = document.getElementById('room-topic').value;
+    const roomId = `room-${Date.now().toString(36)}`;
+    
+    try {
+      await api('POST', {}, {
+        type: 'room-create',
+        roomId,
+        data: { roomName: name, hostId: State.user.userId, hostName: State.user.displayName, topic }
+      });
+      await this.enter(roomId, true);
+    } catch (err) { UI.toast(err.message, 'error'); }
+  },
+  async enter(roomId, isHost = false) {
+    State.room = roomId;
+    State.isHost = isHost;
+    UI.show('room-screen');
+    UI.updateRoomUI(roomId, isHost);
+    await WebRTC.initLocalStream();
+    this.startPolling(roomId);
+    if (isHost) UI.log('🏠 You are the host. Waiting for participants...', 'info');
+    else UI.log('🔗 Joined room. Waiting for host...', 'info');
+  },
+  async list() {
+    const listEl = document.getElementById('rooms-list');
+    listEl.innerHTML = 'Loading rooms…';
+    try {
+      const res = await api('GET', { action: 'list-rooms' });
+      if (!res.rooms || res.rooms.length === 0) {
+        listEl.innerHTML = '<p style="color:#666; padding:10px;">No active rooms</p>';
+        return;
+      }
+      listEl.innerHTML = res.rooms.map(r => `
+        <div class="room-card" onclick="Room.join('${r.roomId}')">
+          <div class="flex" style="justify-content:space-between">
+            <strong>${r.roomName}</strong>
+            <span class="badge ${r.isFull ? 'full' : ''}">${r.participantCount}/${CONFIG.MAX_PEERS}</span>
+          </div>
+          <div class="room-meta">${r.topic || 'No topic'} · Host: ${r.hostName}</div>
+        </div>
+      `).join('');
+    } catch { listEl.innerHTML = '<p style="color:var(--danger)">Failed to load rooms</p>'; }
+  },
+  async join(roomId) {
+    if (!roomId) return UI.toast('Enter a valid Room ID', 'error');
+    try {
+      const res = await api('GET', { action: 'room-info', roomId });
+      if (res.room.isFull && !State.isHost) return UI.toast('Room is full', 'error');
+      if (res.room.status === 'closed') return UI.toast('Room is closed', 'error');
+      
+      // Increment participant count
+      await api('POST', {}, { type: 'room-update', roomId, data: { participantCount: res.room.participantCount + 1 } });
+      await this.enter(roomId, false);
+    } catch (err) { UI.toast(err.message || 'Room not found', 'error'); }
+  },
+  async delete() {
+    if (!confirm('Delete this room? All participants will be disconnected.')) return;
+    try {
+      await api('POST', {}, { type: 'room-delete', roomId: State.room, data: { hostId: State.user.userId } });
+      WebRTC.cleanup();
+      UI.show('lobby-screen');
+      UI.toast('Room deleted');
+    } catch { UI.toast('Failed to delete room', 'error'); }
+  },
+  async leave() {
+    if (!State.room) return;
+    WebRTC.cleanup();
+    State.room = null;
+    State.isHost = false;
+    State.isViewer = false;
+    UI.show('lobby-screen');
+    UI.toast('Left room');
+  },
+  async stepAway() {
+    if (!State.room) return;
+    const action = State.isHost ? 'host-exit' : 'room-update';
+    const payload = State.isHost ? { type: 'host-exit', roomId: State.room } : { type: 'room-update', roomId: State.room, data: { status: 'away' } };
+    await api('POST', {}, payload);
+    UI.toast('You stepped away');
+    WebRTC.cleanup();
+    UI.show('lobby-screen');
+  },
+  startPolling(roomId) {
+    clearInterval(State.pollTimer);
+    State.pollTimer = setInterval(async () => {
+      try {
+        const res = await api('GET', { roomId, type: CONFIG.SIGNAL_TYPE, targetId: State.user.userId });
+        if (res.messages?.length > 0) {
+          res.messages.forEach(msg => WebRTC.handleSignal(msg.data, msg.senderId));
+        }
+      } catch (e) { /* Silent fail for polling */ }
+    }, CONFIG.POLL_INTERVAL);
+  }
+};
+
+/**
+ * 🎥 WEBRTC MODULE
+ */
+const WebRTC = {
+  async initLocalStream() {
+    try {
+      State.localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+      document.querySelector('.peer-card video')?.remove();
+      const vid = document.createElement('video');
+      vid.srcObject = State.localStream;
+      vid.autoplay = true; vid.muted = true; vid.playsInline = true;
+      const card = document.querySelector('#peer-grid .peer-card');
+      card.insertBefore(vid, card.firstChild);
+    } catch {
+      UI.log('⚠️ Camera/Mic access denied. Audio/Video will be disabled.', 'warn');
+    }
+  },
+  toggleMedia(type) {
+    if (!State.localStream) return;
+    const tracks = State.localStream.getTracks().filter(t => t.kind === type);
+    tracks.forEach(t => t.enabled = !t.enabled);
+    document.getElementById(type === 'audio' ? 'btn-mic' : 'btn-cam').classList.toggle('muted', !tracks[0]?.enabled);
+  },
+  async shareScreen() {
+    try {
+      const screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+      const videoTrack = screenStream.getVideoTracks()[0];
+      State.peers.forEach((p, id) => {
+        const sender = p.connection.getSenders().find(s => s.track?.kind === 'video');
+        if (sender) sender.replaceTrack(videoTrack);
+      });
+      UI.toast('Screen sharing started');
+      videoTrack.onended = () => this.initLocalStream().then(() => UI.toast('Screen sharing ended'));
+    } catch { UI.toast('Screen share canceled', 'warn'); }
+  },
+  sendJoinRequest() {
+    signal(State.room, 'join-request', {}, '');
+    document.getElementById('btn-request-join').disabled = true;
+    document.getElementById('btn-request-join').textContent = '⏳ Request Sent';
+    UI.toast('Request sent to host');
+  },
+  handleSignal(data, senderId) {
+    switch (data.action) {
+      case 'join-request':
+        if (State.isHost) {
+          document.getElementById('modal-join-req-text').textContent = `${data.senderName} wants to join the call`;
+          Modal.open('modal-join-req', { senderId, senderName: data.senderName });
+        }
+        break;
+      case 'join-allowed':
+        document.getElementById('btn-request-join').classList.add('hidden');
+        State.isViewer = false;
+        document.getElementById('viewer-status').classList.add('hidden');
+        this.createConnection(senderId, true);
+        break;
+      case 'join-denied':
+        UI.toast('Host denied your join request', 'warn');
+        document.getElementById('btn-request-join').textContent = 'Request to Join';
+        document.getElementById('btn-request-join').disabled = false;
+        break;
+      case 'offer':
+        this.handleRemoteOffer(data.sdp, senderId);
+        break;
+      case 'answer':
+        this.handleRemoteAnswer(data.sdp, senderId);
+        break;
+      case 'ice-candidate':
+        this.handleIceCandidate(data.candidate, senderId);
+        break;
+      case 'leave':
+        this.removePeer(senderId);
+        break;
+      case 'host-away':
+        document.getElementById('host-away-status').classList.remove('hidden');
+        break;
+    }
+  },
+  async createConnection(peerId, isInitiator = false) {
+    if (State.peers.has(peerId)) return;
+    
+    const pc = new RTCPeerConnection({
+      iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+    });
+    State.peers.set(peerId, { connection: pc, stream: null });
+
+    pc.onicecandidate = e => {
+      if (e.candidate) signal(State.room, 'ice-candidate', { candidate: e.candidate }, peerId);
+    };
+    pc.ontrack = e => {
+      const peer = State.peers.get(peerId);
+      peer.stream = e.streams[0];
+      UI.addPeerVideo(peerId, e.streams[0], e.streams[0].getTracks()[0].kind === 'video');
+    };
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') this.removePeer(peerId);
+    };
+
+    State.localStream?.getTracks().forEach(t => pc.addTrack(t, State.localStream));
+
+    if (isInitiator) {
+      try {
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        await signal(State.room, 'offer', { sdp: offer }, peerId);
+      } catch (e) { UI.log(`Offer failed: ${e.message}`, 'error'); }
+    }
+  },
+  async handleRemoteOffer(sdp, peerId) {
+    await this.createConnection(peerId, false);
+    const pc = State.peers.get(peerId).connection;
+    await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    await signal(State.room, 'answer', { sdp: answer }, peerId);
+  },
+  async handleRemoteAnswer(sdp, peerId) {
+    const pc = State.peers.get(peerId)?.connection;
+    if (pc) await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+  },
+  async handleIceCandidate(candidate, peerId) {
+    const pc = State.peers.get(peerId)?.connection;
+    if (pc && pc.remoteDescription) await pc.addIceCandidate(new RTCIceCandidate(candidate));
+  },
+  removePeer(peerId) {
+    const peer = State.peers.get(peerId);
+    if (peer) {
+      peer.connection.close();
+      State.peers.delete(peerId);
+      UI.removePeerVideo(peerId);
+      UI.log(`👤 ${peerId.slice(0,8)} disconnected`, 'warn');
+    }
+  },
+  cleanup() {
+    State.peers.forEach(p => p.connection.close());
+    State.peers.clear();
+    clearInterval(State.pollTimer);
+    State.localStream?.getTracks().forEach(t => t.stop());
+    State.localStream = null;
+    UI.resetPeers();
+  }
+};
+
+/**
+ * 🖼️ UI MODULE
+ */
+const UI = {
+  show(screenId) {
+    ['auth-screen', 'lobby-screen', 'room-screen'].forEach(id => {
+      document.getElementById(id).classList.toggle('hidden', id !== screenId);
+    });
+  },
+  updateRoomUI(roomId, isHost) {
+    document.getElementById('room-title').textContent = isHost ? '🏠 Host: ' + document.getElementById('room-name').value || 'Room' : '👤 Viewer';
+    document.getElementById('room-participants').textContent = '1 / ' + CONFIG.MAX_PEERS;
+    document.getElementById('btn-delete').classList.toggle('hidden', !isHost);
+    document.getElementById('viewer-status').classList.toggle('hidden', isHost);
+    document.getElementById('btn-request-join').classList.toggle('hidden', isHost);
+    document.getElementById('host-away-status').classList.add('hidden');
+  },
+  toggleAuth(mode) { Auth.toggleAuth(mode); },
+  togglePassword(id) { Auth.togglePassword(id); },
+  toast(msg, type='info') {
+    const t = document.getElementById('toast');
+    t.textContent = msg;
+    t.style.borderLeftColor = type === 'error' ? 'var(--danger)' : 'var(--success)';
+    t.classList.add('show');
+    setTimeout(() => t.classList.remove('show'), 3000);
+  },
+  log(msg, type='info') {
+    const box = document.getElementById('log-box');
+    box.innerHTML += `<div class="log-entry ${type}">${msg}</div>`;
+    box.scrollTop = box.scrollHeight;
+  },
+  addPeerVideo(id, stream, hasVideo) {
+    // Simplified: Replace waiting slots
+    const slots = ['#peer-wait-1', '#peer-wait-2', '#peer-wait-3'];
+    for (let sel of slots) {
+      const el = document.querySelector(sel);
+      if (el && !el.dataset.occupied) {
+        el.dataset.occupied = 'true';
+        el.dataset.id = id;
+        el.innerHTML = `
+          ${hasVideo ? `<video autoplay playsinline></video>` : `<div style="height:150px; background:#000; display:flex; align-items:center; justify-content:center; border-radius:var(--radius);">🎙️ Audio Only</div>`}
+          <div class="peer-label">${id.slice(0,8)}...</div>`;
+        if (hasVideo) el.querySelector('video').srcObject = stream;
+        break;
+      }
+    }
+  },
+  removePeerVideo(id) {
+    document.querySelectorAll('[data-id]').forEach(el => {
+      if (el.dataset.id === id) {
+        el.dataset.occupied = false;
+        el.dataset.id = '';
+        el.innerHTML = `<div style="height:150px; background:#000; display:flex; align-items:center; justify-content:center; color:#555; border-radius:var(--radius);">👤 Waiting…</div>`;
+      }
+    });
+  },
+  resetPeers() {
+    document.querySelectorAll('[data-id]').forEach(el => {
+      el.dataset.occupied = false;
+      el.dataset.id = '';
+      el.innerHTML = `<div style="height:150px; background:#000; display:flex; align-items:center; justify-content:center; color:#555; border-radius:var(--radius);">👤 Waiting…</div>`;
+    });
+  }
+};
+
+/**
+ * 📦 MODAL HANDLERS
+ */
+const Modal = {
+  open(id, data = {}) { document.getElementById(id).classList.remove('hidden'); this.data = data; },
+  close(id) { document.getElementById(id).classList.add('hidden'); },
+  acceptIncoming() {
+    // For demo, assumes incoming connection request is handled via join-allowed
+    this.close('modal-incoming');
+  },
+  allowJoin() {
+    signal(State.room, 'join-allowed', {}, this.data.senderId);
+    this.close('modal-join-req');
+    UI.log(`✅ Allowed ${this.data.senderName} to join`, 'info');
+  },
+  denyJoin() {
+    signal(State.room, 'join-denied', {}, this.data.senderId);
+    this.close('modal-join-req');
+    UI.log(`❌ Denied ${this.data.senderName}`, 'warn');
+  }
+};
+
+// 🚀 INIT
+document.getElementById('create-room-form').onsubmit = async (e) => { e.preventDefault(); Room.create(); };
+Auth.init();
+UI.log('🌐 Ready. Waiting for user input...', 'info');
+</script>
+</body>
+</html>

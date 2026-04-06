@@ -1,0 +1,951 @@
+// ─── CONFIG & DEBUG SETTINGS ──────────────────────────────────────────────────
+const CONFIG = {
+  SHEET_NAME: "signaling",
+  ROOMS_SHEET: "rooms",
+  USERS_SHEET: "users",
+  MAX_PARTICIPANTS: 4,
+  DEBUG_MODE: true,              // 🔍 Set to false in production
+  LOG_TO_CONSOLE: true,          // Log to Apps Script console
+  LOG_TO_SHEET: false,           // Optional: log errors to a "debug_log" sheet
+  REQUEST_TIMEOUT_MS: 30000,     // Max execution time warning threshold
+};
+
+// ─── GLOBAL LOGGING UTILITIES ─────────────────────────────────────────────────
+/**
+ * Unified logger - outputs to console and optionally to a debug sheet
+ * @param {string} level - 'info' | 'warn' | 'error' | 'debug'
+ * @param {string} message - Log message
+ * @param {Object=} context - Optional context data
+ */
+function log(level, message, context = null) {
+  if (!CONFIG.LOG_TO_CONSOLE && !CONFIG.LOG_TO_SHEET) return;
+  
+  const timestamp = new Date().toISOString();
+  const prefix = `[${timestamp}] [${level.toUpperCase()}]`;
+  const fullMsg = context ? `${prefix} ${message} → ${JSON.stringify(context)}` : `${prefix} ${message}`;
+  
+  if (CONFIG.LOG_TO_CONSOLE) {
+    if (level === 'error') console.error(fullMsg);
+    else if (level === 'warn') console.warn(fullMsg);
+    else console.log(fullMsg);
+  }
+  
+  if (CONFIG.LOG_TO_SHEET && CONFIG.DEBUG_MODE) {
+    try {
+      const logSheet = getOrCreateSheet("debug_log", ["timestamp", "level", "message", "context"]);
+      logSheet.appendRow([timestamp, level, message, context ? JSON.stringify(context) : ""]);
+    } catch (e) {
+      // Silent fail to avoid infinite loops
+    }
+  }
+}
+
+/**
+ * Debug-only logger shorthand
+ */
+function debug(message, context = null) {
+  if (CONFIG.DEBUG_MODE) log('debug', message, context);
+}
+
+/**
+ * Error handler wrapper with consistent response format
+ */
+function handleError(funcName, error, context = null) {
+  log('error', `❌ ${funcName} failed`, { error: error.message, stack: error.stack, context });
+  return jsonResponse({ 
+    success: false, 
+    error: error.message,
+    debug: CONFIG.DEBUG_MODE ? { func: funcName, context } : undefined 
+  });
+}
+
+// ─── SHEET HELPERS ────────────────────────────────────────────────────────────
+/**
+ * Get sheet with auto-creation and column validation
+ */
+function getOrCreateSheet(name, headers) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = ss.getSheetByName(name);
+  
+  if (!sheet) {
+    debug(`Creating new sheet: ${name}`, { headers });
+    sheet = ss.insertSheet(name);
+    sheet.appendRow(headers);
+    sheet.setFrozenRows(1);
+    sheet.autoResizeColumns(1, headers.length);
+    return sheet;
+  }
+  
+  // 🔧 FIX: Handle sheets that exist but are empty or corrupted
+  const lastCol = sheet.getLastColumn();
+  const lastRow = sheet.getLastRow();
+  
+  // If sheet has no columns or no rows, rebuild headers
+  if (lastCol === 0 || lastRow === 0) {
+    debug(`Sheet "${name}" is empty/corrupted — rebuilding headers`, { lastCol, lastRow });
+    sheet.clear(); // Clear any partial data
+    sheet.appendRow(headers);
+    sheet.setFrozenRows(1);
+    sheet.autoResizeColumns(1, headers.length);
+    return sheet;
+  }
+  
+  // Optional: validate headers match (dev-only)
+  if (CONFIG.DEBUG_MODE) {
+    try {
+      const existingHeaders = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+      if (JSON.stringify(existingHeaders) !== JSON.stringify(headers)) {
+        log('warn', `Sheet "${name}" headers mismatch`, { 
+          expected: headers, 
+          actual: existingHeaders 
+        });
+      }
+    } catch (e) {
+      log('warn', `Could not validate headers for "${name}"`, { error: e.message });
+    }
+  }
+  
+  return sheet;
+}
+
+function ensureSheets() {
+  debug("Ensuring required sheets exist");
+  getOrCreateSheet(CONFIG.SHEET_NAME, [
+    "roomId", "type", "data", "timestamp", "processed",
+    "senderId", "targetId", "senderName"
+  ]);
+  getOrCreateSheet(CONFIG.ROOMS_SHEET, [
+    "roomId", "roomName", "hostId", "hostName",
+    "participantCount", "viewerCount", "status",
+    "createdAt", "lastActivity", "topic"
+  ]);
+  getOrCreateSheet(CONFIG.USERS_SHEET, [
+    "userId", "username", "passwordHash", "displayName", "createdAt", "lastLogin"
+  ]);
+}
+
+// ─── SECURITY & UTILS ─────────────────────────────────────────────────────────
+/**
+ * Simple hash function (XOR-fold + base36)
+ * ⚠️ For demo/prototype use only — NOT production secure
+ */
+function simpleHash(str) {
+  let h = 5381;
+  for (let i = 0; i < str.length; i++) {
+    h = ((h << 5) + h) ^ str.charCodeAt(i);
+    h = h & 0xFFFFFFFF;
+  }
+  return (h >>> 0).toString(36).padStart(7, "0") +
+         str.length.toString(36).padStart(3, "0");
+}
+
+/**
+ * Generate a short, URL-safe unique ID
+ */
+function generateUserId() {
+  return "u-" + Utilities.getUuid().replace(/-/g, "").slice(0, 12);
+}
+
+/**
+ * Generate a short room ID (for testing/demo)
+ */
+function generateRoomId(prefix = "room") {
+  return `${prefix}-${Utilities.getUuid().slice(0, 8)}`;
+}
+
+/**
+ * Safe JSON parse with error handling
+ */
+function safeJsonParse(str, fallback = null) {
+  try {
+    return JSON.parse(str);
+  } catch (e) {
+    log('warn', 'JSON parse failed', { input: str?.slice(0, 100), error: e.message });
+    return fallback;
+  }
+}
+
+// ─── RESPONSE UTILITIES ───────────────────────────────────────────────────────
+/**
+ * Standard JSON response with optional debug metadata
+ */
+function jsonResponse(obj, metadata = {}) {
+  const response = { ...obj };
+  
+  // Add debug info if enabled
+  if (CONFIG.DEBUG_MODE && CONFIG.LOG_TO_CONSOLE) {
+    response._debug = {
+      timestamp: new Date().toISOString(),
+      executionTimeMs: metadata.executionTimeMs || null,
+      sheetsAccessed: metadata.sheetsAccessed || []
+    };
+  }
+  
+  return ContentService
+    .createTextOutput(JSON.stringify(response))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+/**
+ * Measure execution time for a function (decorator pattern)
+ */
+function timedExecution(label, fn) {
+  const start = Date.now();
+  try {
+    return fn();
+  } finally {
+    const duration = Date.now() - start;
+    debug(`⏱ ${label} completed in ${duration}ms`);
+    if (duration > CONFIG.REQUEST_TIMEOUT_MS) {
+      log('warn', `⚠️ Slow execution: ${label} took ${duration}ms (threshold: ${CONFIG.REQUEST_TIMEOUT_MS}ms)`);
+    }
+  }
+}
+
+// ─── MAIN ENTRY: POST ─────────────────────────────────────────────────────────
+function doPost(e) {
+  return timedExecution("doPost", () => {
+    const startTime = Date.now();
+    let sheetsAccessed = [];
+    
+    try {
+      debug("📥 doPost received", { 
+        postDataLength: e?.postData?.contents?.length,
+        hasBody: !!e?.postData?.contents 
+      });
+      
+      if (!e || !e.postData || !e.postData.contents) {
+        throw new Error("Missing request body. Ensure Content-Type: application/json");
+      }
+      
+      ensureSheets();
+      sheetsAccessed.push(CONFIG.SHEET_NAME, CONFIG.ROOMS_SHEET, CONFIG.USERS_SHEET);
+      
+      const body = safeJsonParse(e.postData.contents);
+      if (!body) throw new Error("Invalid JSON in request body");
+      
+      debug("🔍 Parsed request", { type: body.type, keys: Object.keys(body) });
+      
+      const { type } = body;
+      
+      // Route handlers
+      const handlers = {
+        // Auth
+        "auth-register": () => handleRegister(body),
+        "auth-login": () => handleLogin(body),
+        "check-user": () => handleCheckUser(body.data?.username || body.username),
+        
+        // Rooms
+        "room-create": () => handleRoomCreate(body),
+        "room-update": () => handleRoomUpdate(body),
+        "room-close": () => handleRoomClose(body),
+        "room-delete": () => handleRoomDelete(body),
+        "host-enter": () => handleHostEnter(body),
+        "host-exit": () => handleHostExit(body),
+        
+        // Signaling (default fallback)
+        "default": () => handleSignalingMessage(body)
+      };
+      
+      const handler = handlers[type] || handlers["default"];
+      const result = handler();
+      
+      // Add timing to response in debug mode
+      if (CONFIG.DEBUG_MODE) {
+        const parsed = safeJsonParse(result.getContent()) || {};
+        parsed._debug = {
+          ...parsed._debug,
+          executionTimeMs: Date.now() - startTime,
+          sheetsAccessed: [...new Set(sheetsAccessed)]
+        };
+        return jsonResponse(parsed);
+      }
+      
+      return result;
+      
+    } catch (err) {
+      return handleError("doPost", err, { requestBody: CONFIG.DEBUG_MODE ? e?.postData?.contents?.slice(0, 500) : undefined });
+    }
+  });
+}
+
+// ─── MAIN ENTRY: GET ──────────────────────────────────────────────────────────
+function doGet(e) {
+  return timedExecution("doGet", () => {
+    try {
+      debug("📥 doGet received", { parameters: e?.parameter });
+      
+      ensureSheets();
+      
+      const { roomId, type, targetId, action } = e.parameter || {};
+      
+      // Debug/Test endpoints (only in DEBUG_MODE)
+      if (CONFIG.DEBUG_MODE) {
+        if (action === "debug-status") return handleDebugStatus();
+        if (action === "debug-clear-test-data") return handleClearTestData();
+        if (action === "debug-generate-test-user") return handleGenerateTestUser(e.parameter);
+        if (action === "debug-generate-test-room") return handleGenerateTestRoom(e.parameter);
+      }
+      
+      // Standard routes
+      if (action === "list-rooms") return handleListRooms();
+      if (action === "room-info") return handleRoomInfo(roomId);
+      if (action === "check-user") return handleCheckUser(e.parameter.username);
+      
+      // Default: poll for signaling messages
+      return handleSignalingPoll({ roomId, type, targetId });
+      
+    } catch (err) {
+      return handleError("doGet", err, { parameters: CONFIG.DEBUG_MODE ? e?.parameter : undefined });
+    }
+  });
+}
+
+// ─── SIGNALING (extracted for clarity) ────────────────────────────────────────
+function handleSignalingMessage(body) {
+  debug("📡 Processing signaling message", { 
+    roomId: body.roomId, 
+    type: body.type,
+    senderId: body.senderId 
+  });
+  
+  const { roomId, data, senderId, targetId, senderName } = body;
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.SHEET_NAME);
+  
+  const row = [
+    roomId || "",
+    body.type || "unknown",
+    JSON.stringify(data || {}),
+    new Date().toISOString(),
+    false,
+    senderId || "",
+    targetId || "",
+    senderName || "Anonymous"
+  ];
+  
+  sheet.appendRow(row);
+  debug("✅ Message appended to signaling sheet", { rowId: sheet.getLastRow() });
+  
+  updateRoomActivity(roomId);
+  return jsonResponse({ success: true, messageId: sheet.getLastRow() });
+}
+
+function handleSignalingPoll(params) {
+  const { roomId, type, targetId } = params;
+  debug("🔍 Polling for messages", { roomId, type, targetId });
+  
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.SHEET_NAME);
+  const rows = sheet.getDataRange().getValues();
+  const results = [];
+  let processedCount = 0;
+  
+  for (let i = 1; i < rows.length; i++) {
+    const [rId, rType, rData, rTime, rProcessed, rSenderId, rTargetId, rSenderName] = rows[i];
+    
+    const matches = 
+      rId === roomId &&
+      rType === type &&
+      rProcessed === false &&
+      (!targetId || !rTargetId || rTargetId === "" || rTargetId === targetId);
+    
+    if (matches) {
+      results.push({
+        type: rType,
+        data: safeJsonParse(rData, {}),
+        timestamp: rTime,
+        senderId: rSenderId,
+        senderName: rSenderName,
+        targetId: rTargetId
+      });
+      sheet.getRange(i + 1, 5).setValue(true); // Mark as processed
+      processedCount++;
+    }
+  }
+  
+  debug(`📤 Returned ${results.length} messages, marked ${processedCount} as processed`);
+  return jsonResponse({ success: true, messages: results, count: results.length });
+}
+
+// ─── AUTH HANDLERS ────────────────────────────────────────────────────────────
+function handleRegister(body) {
+  return timedExecution("handleRegister", () => {
+    try {
+      const { username, password, displayName } = body.data || body;
+      debug("🔐 Registration attempt", { username, hasPassword: !!password, displayName });
+      
+      // Validation
+      if (!username || !password) {
+        return jsonResponse({ success: false, error: "Username and password are required." });
+      }
+      
+      if (!/^[a-zA-Z0-9_]{3,20}$/.test(username)) {
+        return jsonResponse({ 
+          success: false, 
+          error: "Username must be 3-20 characters (letters, numbers, underscore only)." 
+        });
+      }
+      
+      if (password.length < 6) {
+        return jsonResponse({ success: false, error: "Password must be at least 6 characters." });
+      }
+      
+      const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.USERS_SHEET);
+      const rows = sheet.getDataRange().getValues();
+      
+      // Check for existing username (case-insensitive)
+      const lowerUsername = username.toLowerCase();
+      for (let i = 1; i < rows.length; i++) {
+        const existingUser = rows[i][1]?.toString().toLowerCase();
+        if (existingUser === lowerUsername) {
+          debug("⚠️ Username already taken", { username });
+          return jsonResponse({ success: false, error: "Username already taken." });
+        }
+      }
+      
+      // Create user
+      const now = new Date().toISOString();
+      const userId = generateUserId();
+      const hash = simpleHash(password + lowerUsername);
+      
+      sheet.appendRow([
+        userId,
+        lowerUsername,
+        hash,
+        displayName || username,
+        now,
+        now
+      ]);
+      
+      debug("✅ User registered successfully", { userId, username: lowerUsername });
+      
+      return jsonResponse({
+        success: true,
+        message: "Registration successful!",
+        user: { 
+          userId, 
+          username: lowerUsername, 
+          displayName: displayName || username 
+        }
+      });
+      
+    } catch (err) {
+      return handleError("handleRegister", err);
+    }
+  });
+}
+
+function handleLogin(body) {
+  return timedExecution("handleLogin", () => {
+    try {
+      const { username, password } = body.data || body;
+      debug("🔐 Login attempt", { username });
+      
+      if (!username || !password) {
+        return jsonResponse({ success: false, error: "Username and password are required." });
+      }
+      
+      const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.USERS_SHEET);
+      const rows = sheet.getDataRange().getValues();
+      const hash = simpleHash(password + username.toLowerCase());
+      
+      for (let i = 1; i < rows.length; i++) {
+        const [userId, uname, storedHash, displayName] = rows[i];
+        
+        if (uname?.toString().toLowerCase() === username.toLowerCase()) {
+          if (storedHash?.toString() !== hash) {
+            debug("⚠️ Login failed: incorrect password", { username });
+            return jsonResponse({ success: false, error: "Incorrect password." });
+          }
+          
+          // Update last login
+          sheet.getRange(i + 1, 6).setValue(new Date().toISOString());
+          debug("✅ Login successful", { userId, username });
+          
+          return jsonResponse({
+            success: true,
+            message: "Login successful!",
+            user: { 
+              userId: userId.toString(), 
+              username: uname.toString(), 
+              displayName: displayName.toString() 
+            }
+          });
+        }
+      }
+      
+      debug("⚠️ Login failed: user not found", { username });
+      return jsonResponse({ success: false, error: "User not found." });
+      
+    } catch (err) {
+      return handleError("handleLogin", err);
+    }
+  });
+}
+
+function handleCheckUser(username) {
+  try {
+    if (!username) return jsonResponse({ success: false, error: "No username given." });
+    
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.USERS_SHEET);
+    const rows = sheet.getDataRange().getValues();
+    const lower = username.toLowerCase();
+    
+    for (let i = 1; i < rows.length; i++) {
+      if (rows[i][1]?.toString().toLowerCase() === lower) {
+        return jsonResponse({ success: true, exists: true, username: lower });
+      }
+    }
+    
+    return jsonResponse({ success: true, exists: false, username: lower });
+    
+  } catch (err) {
+    return handleError("handleCheckUser", err);
+  }
+}
+
+// ─── ROOM HANDLERS ────────────────────────────────────────────────────────────
+function handleRoomCreate(body) {
+  return timedExecution("handleRoomCreate", () => {
+    try {
+      const { roomId, data } = body;
+      debug("🏠 Creating room", { roomId, roomName: data?.roomName });
+      
+      const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.ROOMS_SHEET);
+      const rows = sheet.getDataRange().getValues();
+      
+      // Check for duplicate
+      for (let i = 1; i < rows.length; i++) {
+        if (rows[i][0] === roomId) {
+          return jsonResponse({ success: false, error: "Room already exists." });
+        }
+      }
+      
+      const now = new Date().toISOString();
+      sheet.appendRow([
+        roomId,
+        data?.roomName || roomId,
+        data?.hostId || "",
+        data?.hostName || "Host",
+        1,   // participantCount (host = 1)
+        0,   // viewerCount
+        "active",
+        now,
+        now,
+        data?.topic || ""
+      ]);
+      
+      debug("✅ Room created", { roomId });
+      return jsonResponse({ success: true, roomId, message: "Room created!" });
+      
+    } catch (err) {
+      return handleError("handleRoomCreate", err);
+    }
+  });
+}
+
+function handleRoomUpdate(body) {
+  try {
+    const { roomId, data } = body;
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.ROOMS_SHEET);
+    const rows = sheet.getDataRange().getValues();
+    
+    for (let i = 1; i < rows.length; i++) {
+      if (rows[i][0] === roomId) {
+        if (data.participantCount !== undefined) sheet.getRange(i + 1, 5).setValue(data.participantCount);
+        if (data.viewerCount !== undefined) sheet.getRange(i + 1, 6).setValue(data.viewerCount);
+        if (data.status !== undefined) sheet.getRange(i + 1, 7).setValue(data.status);
+        sheet.getRange(i + 1, 9).setValue(new Date().toISOString());
+        return jsonResponse({ success: true });
+      }
+    }
+    
+    return jsonResponse({ success: false, error: "Room not found." });
+  } catch (err) {
+    return handleError("handleRoomUpdate", err);
+  }
+}
+
+function handleRoomClose(body) {
+  try {
+    const { roomId } = body;
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.ROOMS_SHEET);
+    const rows = sheet.getDataRange().getValues();
+    
+    for (let i = 1; i < rows.length; i++) {
+      if (rows[i][0] === roomId) {
+        sheet.getRange(i + 1, 7).setValue("closed");
+        sheet.getRange(i + 1, 9).setValue(new Date().toISOString());
+        return jsonResponse({ success: true });
+      }
+    }
+    return jsonResponse({ success: false, error: "Room not found." });
+  } catch (err) {
+    return handleError("handleRoomClose", err);
+  }
+}
+
+function handleRoomDelete(body) {
+  try {
+    const { roomId, data } = body;
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.ROOMS_SHEET);
+    const rows = sheet.getDataRange().getValues();
+    
+    for (let i = 1; i < rows.length; i++) {
+      if (rows[i][0] === roomId) {
+        // Ownership verification
+        if (data?.hostId && rows[i][2]?.toString() !== data.hostId.toString()) {
+          return jsonResponse({ success: false, error: "Only the host can delete this room." });
+        }
+        sheet.deleteRow(i + 1);
+        debug("🗑 Room deleted", { roomId });
+        return jsonResponse({ success: true, message: "Room deleted." });
+      }
+    }
+    return jsonResponse({ success: false, error: "Room not found." });
+  } catch (err) {
+    return handleError("handleRoomDelete", err);
+  }
+}
+
+function handleHostEnter(body) {
+  try {
+    const { roomId } = body;
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.ROOMS_SHEET);
+    const rows = sheet.getDataRange().getValues();
+    
+    for (let i = 1; i < rows.length; i++) {
+      if (rows[i][0] === roomId) {
+        sheet.getRange(i + 1, 7).setValue("active");
+        sheet.getRange(i + 1, 9).setValue(new Date().toISOString());
+        return jsonResponse({ success: true });
+      }
+    }
+    return jsonResponse({ success: false, error: "Room not found." });
+  } catch (err) {
+    return handleError("handleHostEnter", err);
+  }
+}
+
+function handleHostExit(body) {
+  try {
+    const { roomId } = body;
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.ROOMS_SHEET);
+    const rows = sheet.getDataRange().getValues();
+    
+    for (let i = 1; i < rows.length; i++) {
+      if (rows[i][0] === roomId) {
+        sheet.getRange(i + 1, 7).setValue("away");
+        sheet.getRange(i + 1, 9).setValue(new Date().toISOString());
+        return jsonResponse({ success: true });
+      }
+    }
+    return jsonResponse({ success: false, error: "Room not found." });
+  } catch (err) {
+    return handleError("handleHostExit", err);
+  }
+}
+
+function handleListRooms() {
+  try {
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.ROOMS_SHEET);
+    const rows = sheet.getDataRange().getValues();
+    const rooms = [];
+    const cutoff = new Date(Date.now() - 10 * 60 * 1000); // 10 min stale
+    
+    for (let i = 1; i < rows.length; i++) {
+      const [roomId, roomName, hostId, hostName, participantCount,
+             viewerCount, status, createdAt, lastActivity, topic] = rows[i];
+      
+      if (!roomId || status === "closed") continue;
+      
+      const lastAct = new Date(lastActivity);
+      if (lastAct < cutoff) continue;
+      
+      const pCount = Number(participantCount) || 0;
+      rooms.push({
+        roomId, roomName, hostId, hostName,
+        participantCount: pCount,
+        viewerCount: Number(viewerCount) || 0,
+        isFull: pCount >= CONFIG.MAX_PARTICIPANTS,
+        status: status || "active",
+        topic: topic || "",
+        createdAt, lastActivity
+      });
+    }
+    
+    debug(`📋 Listed ${rooms.length} active rooms`);
+    return jsonResponse({ success: true, rooms, count: rooms.length });
+    
+  } catch (err) {
+    return handleError("handleListRooms", err);
+  }
+}
+
+function handleRoomInfo(roomId) {
+  try {
+    if (!roomId) return jsonResponse({ success: false, error: "Room ID required." });
+    
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.ROOMS_SHEET);
+    const rows = sheet.getDataRange().getValues();
+    
+    for (let i = 1; i < rows.length; i++) {
+      if (rows[i][0] === roomId) {
+        const [rId, roomName, hostId, hostName, participantCount,
+               viewerCount, status, createdAt, lastActivity, topic] = rows[i];
+        
+        const pCount = Number(participantCount) || 0;
+        return jsonResponse({
+          success: true,
+          room: {
+            roomId: rId, roomName, hostId, hostName,
+            participantCount: pCount,
+            viewerCount: Number(viewerCount) || 0,
+            isFull: pCount >= CONFIG.MAX_PARTICIPANTS,
+            status, topic, createdAt, lastActivity
+          }
+        });
+      }
+    }
+    
+    return jsonResponse({ success: false, error: "Room not found." });
+  } catch (err) {
+    return handleError("handleRoomInfo", err);
+  }
+}
+
+function updateRoomActivity(roomId) {
+  if (!roomId) return;
+  try {
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.ROOMS_SHEET);
+    const rows = sheet.getDataRange().getValues();
+    
+    for (let i = 1; i < rows.length; i++) {
+      if (rows[i][0] === roomId) {
+        sheet.getRange(i + 1, 9).setValue(new Date().toISOString());
+        debug("🔄 Updated room activity", { roomId });
+        break;
+      }
+    }
+  } catch (e) {
+    // Silent fail - activity update is non-critical
+    if (CONFIG.DEBUG_MODE) log('warn', 'Failed to update room activity', { roomId, error: e.message });
+  }
+}
+
+// ─── DEBUG & TEST ENDPOINTS (DEBUG_MODE ONLY) ─────────────────────────────────
+/**
+ * GET ?action=debug-status
+ * Returns system health & config info
+ */
+function handleDebugStatus() {
+  if (!CONFIG.DEBUG_MODE) return jsonResponse({ success: false, error: "Debug mode disabled" });
+  
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  return jsonResponse({
+    success: true,
+    debug: true,
+    config: {
+      DEBUG_MODE: CONFIG.DEBUG_MODE,
+      LOG_TO_CONSOLE: CONFIG.LOG_TO_CONSOLE,
+      LOG_TO_SHEET: CONFIG.LOG_TO_SHEET,
+      MAX_PARTICIPANTS: CONFIG.MAX_PARTICIPANTS
+    },
+    sheets: {
+      signaling: ss.getSheetByName(CONFIG.SHEET_NAME)?.getLastRow() || 0,
+      rooms: ss.getSheetByName(CONFIG.ROOMS_SHEET)?.getLastRow() || 0,
+      users: ss.getSheetByName(CONFIG.USERS_SHEET)?.getLastRow() || 0
+    },
+    timestamp: new Date().toISOString()
+  });
+}
+
+/**
+ * GET ?action=debug-clear-test-data
+ * WARNING: Deletes all test data. Use with caution.
+ */
+function handleClearTestData() {
+  if (!CONFIG.DEBUG_MODE) return jsonResponse({ success: false, error: "Debug mode disabled" });
+  
+  try {
+    // Clear signaling (keep headers)
+    const sigSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.SHEET_NAME);
+    if (sigSheet && sigSheet.getLastRow() > 1) {
+      sigSheet.getRange(2, 1, sigSheet.getLastRow() - 1, sigSheet.getLastColumn()).clearContent();
+    }
+    
+    // Clear test rooms (keep non-test rooms if identifiable)
+    const roomSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.ROOMS_SHEET);
+    if (roomSheet) {
+      const rows = roomSheet.getDataRange().getValues();
+      for (let i = rows.length - 1; i >= 1; i--) {
+        if (rows[i][0]?.toString().startsWith("test-") || rows[i][1]?.toString().startsWith("Test")) {
+          roomSheet.deleteRow(i + 1);
+        }
+      }
+    }
+    
+    // Clear test users
+    const userSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.USERS_SHEET);
+    if (userSheet) {
+      const rows = userSheet.getDataRange().getValues();
+      for (let i = rows.length - 1; i >= 1; i--) {
+        if (rows[i][1]?.toString().startsWith("testuser") || rows[i][1]?.toString().startsWith("demo")) {
+          userSheet.deleteRow(i + 1);
+        }
+      }
+    }
+    
+    log('info', '🧹 Test data cleared');
+    return jsonResponse({ success: true, message: "Test data cleared. Check logs for details." });
+    
+  } catch (err) {
+    return handleError("handleClearTestData", err);
+  }
+}
+
+/**
+ * GET ?action=debug-generate-test-user&username=demo123&password=pass123
+ * Creates a test user for quick testing
+ */
+function handleGenerateTestUser(params) {
+  if (!CONFIG.DEBUG_MODE) return jsonResponse({ success: false, error: "Debug mode disabled" });
+  
+  const username = params?.username || `testuser-${Date.now().toString(36).slice(-4)}`;
+  const password = params?.password || "demo123456";
+  const displayName = params?.displayName || `Test ${username}`;
+  
+  return handleRegister({
+    type: "auth-register",
+    data: { username, password, displayName }
+  });
+}
+
+/**
+ * GET ?action=debug-generate-test-room&roomName=DemoRoom
+ * Creates a test room for quick testing
+ */
+function handleGenerateTestRoom(params) {
+  if (!CONFIG.DEBUG_MODE) return jsonResponse({ success: false, error: "Debug mode disabled" });
+  
+  const roomId = `test-${Date.now().toString(36)}`;
+  const roomName = params?.roomName || "Demo Room";
+  
+  return handleRoomCreate({
+    type: "room-create",
+    roomId,
+    data: {
+      roomName,
+      hostId: "test-host",
+      hostName: "Test Host",
+      topic: "Auto-generated test room"
+    }
+  });
+}
+
+// ─── CLEANUP (run via time-driven trigger) ────────────────────────────────────
+function cleanupOldRows() {
+  log('info', '🧹 Starting cleanup job');
+  
+  try {
+    ensureSheets();
+    
+    // Clean signaling messages older than 5 min
+    const sigSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.SHEET_NAME);
+    const sigRows = sigSheet.getDataRange().getValues();
+    const cutoff5m = new Date(Date.now() - 5 * 60 * 1000);
+    let deletedSig = 0;
+    
+    for (let i = sigRows.length - 1; i >= 1; i--) {
+      const ts = new Date(sigRows[i][3]);
+      if (ts < cutoff5m) {
+        sigSheet.deleteRow(i + 1);
+        deletedSig++;
+      }
+    }
+    
+    // Mark stale rooms as closed (don't delete — host may return)
+    const roomSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.ROOMS_SHEET);
+    const roomRows = roomSheet.getDataRange().getValues();
+    const cutoff10m = new Date(Date.now() - 10 * 60 * 1000);
+    let closedRooms = 0;
+    
+    for (let i = 1; i < roomRows.length; i++) {
+      const lastAct = new Date(roomRows[i][8]);
+      if (lastAct < cutoff10m && roomRows[i][6] !== "closed") {
+        roomSheet.getRange(i + 1, 7).setValue("closed");
+        closedRooms++;
+      }
+    }
+    
+    log('info', `✅ Cleanup complete: deleted ${deletedSig} signals, closed ${closedRooms} stale rooms`);
+    
+  } catch (err) {
+    log('error', '❌ Cleanup failed', { error: err.message, stack: err.stack });
+  }
+}
+
+/*
+════════════════════════════════════════════════════════════════
+🔧 DEBUGGING & TESTING GUIDE
+════════════════════════════════════════════════════════════════
+
+1️⃣ ENABLE DEBUG MODE:
+   - Set CONFIG.DEBUG_MODE = true above
+   - Set CONFIG.LOG_TO_CONSOLE = true to see logs in Apps Script console
+   - Optional: Set CONFIG.LOG_TO_SHEET = true to log to "debug_log" sheet
+
+2️⃣ VIEW LOGS:
+   - Apps Script Editor → View → Logs (or Ctrl+Enter after running)
+   - Or check the "debug_log" sheet if LOG_TO_SHEET is enabled
+
+3️⃣ TEST ENDPOINTS (append to your Web App URL):
+   
+   📊 System Status:
+   https://script.google.com/macros/s/AKfycbxTqE2wDUh20h60mrc2Yh52cH4IhNIgSUSQsJWLc9QReVr7rKZAlVF4JhiLqkTLPxny/exec?action=debug-status
+   
+   🧹 Clear Test Data (CAUTION):
+   https://script.google.com/macros/s/AKfycbxTqE2wDUh20h60mrc2Yh52cH4IhNIgSUSQsJWLc9QReVr7rKZAlVF4JhiLqkTLPxny/exec?action=debug-clear-test-data
+   
+   👤 Create Test User:
+   https://script.google.com/macros/s/AKfycbxTqE2wDUh20h60mrc2Yh52cH4IhNIgSUSQsJWLc9QReVr7rKZAlVF4JhiLqkTLPxny/exec?action=debug-generate-test-user&username=demo1&password=pass123
+   
+   🏠 Create Test Room:
+   https://script.google.com/macros/s/AKfycbxTqE2wDUh20h60mrc2Yh52cH4IhNIgSUSQsJWLc9QReVr7rKZAlVF4JhiLqkTLPxny/exec?action=debug-generate-test-room&roomName=MyTestRoom
+
+4️⃣ FRONTEND TESTING TIPS:
+   - Use browser DevTools → Network tab to inspect requests/responses
+   - Look for `_debug` field in responses when DEBUG_MODE is on
+   - Check for `executionTimeMs` to spot slow operations
+
+5️⃣ COMMON ISSUES & FIXES:
+   
+   ❌ "Network error" / CORS:
+      → Deploy as Web App: Execute as "Me", Access "Anyone"
+      → Use the /exec URL (not /dev)
+      → Clear browser cache or test in incognito
+   
+   ❌ "Invalid JSON" errors:
+      → Ensure frontend sends: headers: { "Content-Type": "application/json" }
+      → Use JSON.stringify() on request body
+   
+   ❌ Slow responses (>30s):
+      → Check Apps Script quota limits
+      → Reduce sheet.getDataRange() calls; cache results if possible
+      → Consider batch operations instead of row-by-row
+
+6️⃣ PRODUCTION CHECKLIST (before setting DEBUG_MODE = false):
+   ☐ Replace simpleHash() with proper bcrypt/server-side hashing
+   ☐ Add rate limiting (e.g., track requests per IP in a sheet)
+   ☐ Validate & sanitize ALL inputs more strictly
+   ☐ Remove or restrict debug endpoints
+   ☐ Set up error alerting (e.g., email on handleError)
+   ☐ Test cleanup trigger: Edit → Current project's triggers → Add cleanupOldRows (time-driven, 5 min)
+
+════════════════════════════════════════════════════════════════
+
+  WEB_APP URL
+  https://script.google.com/macros/s/AKfycbxTqE2wDUh20h60mrc2Yh52cH4IhNIgSUSQsJWLc9QReVr7rKZAlVF4JhiLqkTLPxny/exec
+
+  Deployment ID
+  AKfycbxTqE2wDUh20h60mrc2Yh52cH4IhNIgSUSQsJWLc9QReVr7rKZAlVF4JhiLqkTLPxny
+*/
