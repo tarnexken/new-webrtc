@@ -184,7 +184,7 @@
         <div id="viewer-status-bar" class="status-bar hidden" style="margin-top:12px;font-size:13px;">
           <span id="viewer-status" class="hidden">👁️ Watching as viewer</span>
           <span id="host-away-status" class="hidden recording-indicator">Host stepped away</span>
-          <button id="btn-request-join" class="hidden" onclick="WebRTC.sendJoinRequest()" style="padding:8px 16px;min-height:36px;font-size:12px;">Request to Join</button>
+          <button id="btn-request-join" onclick="WebRTC.sendJoinRequest()" style="padding:8px 16px;min-height:36px;font-size:12px;">Request to Join</button>
         </div>
 
         <!-- Log Box -->
@@ -458,6 +458,8 @@ const Room = {
   async enter(roomId, isHost = false, roomName = '', hostId = '', hostName = '') {
     State.room   = roomId;
     State.isHost = isHost;
+    // Determine if user is a viewer (not host and not requesting to join as participant)
+    State.isViewer = !isHost;
     State.roomHostId = hostId;   // store for participant-list logic
     UI.show('room-screen');
     UI.updateRoomUI(roomId, isHost, roomName, hostName, hostId);
@@ -483,6 +485,7 @@ const Room = {
             <span class="badge ${r.isFull ? 'full' : 'good'}">${r.participantCount}/${CONFIG.MAX_PEERS}</span>
           </div>
           <div class="room-meta">${r.topic || 'No topic'} · Host: ${r.hostName}</div>
+          <button class="join-btn" style="margin-top:8px;padding:8px 14px;min-height:34px;font-size:12px;border-radius:999px;width:auto;align-self:flex-start;" onclick="event.stopPropagation(); Room.join('${r.roomId}')">Join →</button>
         </div>
       `).join('');
     } catch {
@@ -655,6 +658,7 @@ const WebRTC = {
         State.isViewer = false;
         document.getElementById('viewer-status').classList.add('hidden');
         this.createConnection(senderId, true);
+        UI.toast('Host accepted your request', 'success');
         break;
       case 'join-denied':
         UI.toast('Host denied your request', 'warn');
@@ -795,7 +799,10 @@ const UI = {
     document.getElementById('room-title').textContent = roomName || (isHost ? 'Your Room' : 'Room');
     document.getElementById('room-participants').textContent = '1 / ' + CONFIG.MAX_PEERS;
     document.getElementById('btn-delete').classList.toggle('hidden', !isHost);
+    // Show viewer status bar for non-hosts (participants and viewers)
+    document.getElementById('viewer-status-bar').classList.toggle('hidden', isHost);
     document.getElementById('viewer-status').classList.toggle('hidden', isHost);
+    // Show Request to Join button for non-hosts (participants and viewers)
     document.getElementById('btn-request-join').classList.toggle('hidden', isHost);
     document.getElementById('host-away-status').classList.add('hidden');
 
@@ -1087,6 +1094,42 @@ document.addEventListener('click', (e) => {
     panel.classList.add('hidden');
   }
 });
+
+/* ════════════════════════════════════════════
+   LOADING ANIMATION ON BUTTON CLICKS
+════════════════════════════════════════════ */
+// Add loading animation to all buttons
+document.querySelectorAll('button').forEach(btn => {
+  btn.addEventListener('click', function(e) {
+    if (this.disabled) return;
+    
+    // Create or reuse loading spinner
+    let spinner = this.querySelector('.btn-spinner');
+    if (!spinner) {
+      spinner = document.createElement('span');
+      spinner.className = 'btn-spinner';
+      spinner.style.cssText = 'display:inline-block;width:14px;height:14px;border:2px solid rgba(255,255,255,0.3);border-top-color:#fff;border-radius:50%;animation:spin 0.6s linear infinite;margin-right:6px;vertical-align:middle;';
+      this.insertBefore(spinner, this.firstChild);
+    }
+    
+    // Disable button temporarily
+    const originalDisabled = this.disabled;
+    this.disabled = true;
+    
+    // Re-enable after 1.5 seconds or when page responds
+    setTimeout(() => {
+      if (spinner && spinner.parentNode === this) {
+        spinner.remove();
+      }
+      this.disabled = false;
+    }, 1500);
+  });
+});
+
+// Add spin animation style
+const spinStyle = document.createElement('style');
+spinStyle.textContent = '@keyframes spin{to{transform:rotate(360deg);}}';
+document.head.appendChild(spinStyle);
 
 /* ════════════════════════════════════════════
    INIT
