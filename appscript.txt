@@ -242,6 +242,7 @@ function doPost(e) {
         "room-delete": () => handleRoomDelete(body),
         "host-enter": () => handleHostEnter(body),
         "host-exit": () => handleHostExit(body),
+        "participant-heartbeat": () => handleParticipantHeartbeat(body),
         
         // Signaling (default fallback)
         "default": () => handleSignalingMessage(body)
@@ -662,6 +663,7 @@ function handleListRooms() {
       if (lastAct < cutoff) continue;
       
       const pCount = Number(participantCount) || 0;
+      if (pCount <= 0) continue; // skip rooms with no participants
       rooms.push({
         roomId, roomName, hostId, hostName,
         participantCount: pCount,
@@ -729,6 +731,46 @@ function updateRoomActivity(roomId) {
   } catch (e) {
     // Silent fail - activity update is non-critical
     if (CONFIG.DEBUG_MODE) log('warn', 'Failed to update room activity', { roomId, error: e.message });
+  }
+}
+
+// ─── PARTICIPANT HEARTBEAT ────────────────────────────────────────────────────
+/**
+ * Called every ~10 seconds from the frontend to keep participant count accurate.
+ * Also used to trigger deletion of rooms that have dropped to 0 participants.
+ */
+function handleParticipantHeartbeat(body) {
+  try {
+    const { roomId, data } = body;
+    if (!roomId) return jsonResponse({ success: false, error: "roomId required." });
+
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.ROOMS_SHEET);
+    const rows = sheet.getDataRange().getValues();
+
+    for (let i = 1; i < rows.length; i++) {
+      if (rows[i][0] === roomId) {
+        const count = Number(data?.participantCount);
+        const now = new Date().toISOString();
+
+        if (!isNaN(count) && count <= 0) {
+          // Zero participants — delete the room
+          sheet.deleteRow(i + 1);
+          debug("🗑 Room auto-deleted (0 participants)", { roomId });
+          return jsonResponse({ success: true, deleted: true, message: "Room deleted (no participants)." });
+        }
+
+        if (!isNaN(count)) {
+          sheet.getRange(i + 1, 5).setValue(count);
+        }
+        sheet.getRange(i + 1, 9).setValue(now);
+        debug("💓 Heartbeat received", { roomId, participantCount: count });
+        return jsonResponse({ success: true, deleted: false });
+      }
+    }
+
+    return jsonResponse({ success: false, error: "Room not found." });
+  } catch (err) {
+    return handleError("handleParticipantHeartbeat", err);
   }
 }
 
@@ -863,21 +905,34 @@ function cleanupOldRows() {
       }
     }
     
-    // Mark stale rooms as closed (don't delete — host may return)
+    // Room cleanup: delete zero-participant rooms, mark stale rooms as closed
     const roomSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.ROOMS_SHEET);
     const roomRows = roomSheet.getDataRange().getValues();
     const cutoff10m = new Date(Date.now() - 10 * 60 * 1000);
     let closedRooms = 0;
-    
-    for (let i = 1; i < roomRows.length; i++) {
+    let deletedRooms = 0;
+
+    for (let i = roomRows.length - 1; i >= 1; i--) {
+      const participantCount = Number(roomRows[i][4]) || 0;
+      const status = roomRows[i][6];
       const lastAct = new Date(roomRows[i][8]);
-      if (lastAct < cutoff10m && roomRows[i][6] !== "closed") {
+
+      // Delete rooms with zero participants immediately
+      if (participantCount <= 0) {
+        roomSheet.deleteRow(i + 1);
+        deletedRooms++;
+        debug("🗑 Cleanup deleted zero-participant room", { roomId: roomRows[i][0] });
+        continue;
+      }
+
+      // Mark stale rooms (no activity in 10 min) as closed
+      if (lastAct < cutoff10m && status !== "closed") {
         roomSheet.getRange(i + 1, 7).setValue("closed");
         closedRooms++;
       }
     }
     
-    log('info', `✅ Cleanup complete: deleted ${deletedSig} signals, closed ${closedRooms} stale rooms`);
+    log('info', `✅ Cleanup complete: deleted ${deletedSig} signals, closed ${closedRooms} stale rooms, deleted ${deletedRooms} empty rooms`);
     
   } catch (err) {
     log('error', '❌ Cleanup failed', { error: err.message, stack: err.stack });
@@ -901,16 +956,16 @@ function cleanupOldRows() {
 3️⃣ TEST ENDPOINTS (append to your Web App URL):
    
    📊 System Status:
-   https://script.google.com/macros/s/AKfycbxTqE2wDUh20h60mrc2Yh52cH4IhNIgSUSQsJWLc9QReVr7rKZAlVF4JhiLqkTLPxny/exec?action=debug-status
+   https://script.google.com/macros/s/AKfycbxt7iIzKDsSu1LBNAQTZ1aMVtq1iWCIDAdnLm3b07aSoYVAp5d1M22iyjLJzjZVp251/exec?action=debug-status
    
    🧹 Clear Test Data (CAUTION):
-   https://script.google.com/macros/s/AKfycbxTqE2wDUh20h60mrc2Yh52cH4IhNIgSUSQsJWLc9QReVr7rKZAlVF4JhiLqkTLPxny/exec?action=debug-clear-test-data
+   https://script.google.com/macros/s/AKfycbxt7iIzKDsSu1LBNAQTZ1aMVtq1iWCIDAdnLm3b07aSoYVAp5d1M22iyjLJzjZVp251/exec?action=debug-clear-test-data
    
    👤 Create Test User:
-   https://script.google.com/macros/s/AKfycbxTqE2wDUh20h60mrc2Yh52cH4IhNIgSUSQsJWLc9QReVr7rKZAlVF4JhiLqkTLPxny/exec?action=debug-generate-test-user&username=demo1&password=pass123
+   https://script.google.com/macros/s/AKfycbxt7iIzKDsSu1LBNAQTZ1aMVtq1iWCIDAdnLm3b07aSoYVAp5d1M22iyjLJzjZVp251/exec?action=debug-generate-test-user&username=demo1&password=pass123
    
    🏠 Create Test Room:
-   https://script.google.com/macros/s/AKfycbxTqE2wDUh20h60mrc2Yh52cH4IhNIgSUSQsJWLc9QReVr7rKZAlVF4JhiLqkTLPxny/exec?action=debug-generate-test-room&roomName=MyTestRoom
+   https://script.google.com/macros/s/AKfycbxt7iIzKDsSu1LBNAQTZ1aMVtq1iWCIDAdnLm3b07aSoYVAp5d1M22iyjLJzjZVp251/exec?action=debug-generate-test-room&roomName=MyTestRoom
 
 4️⃣ FRONTEND TESTING TIPS:
    - Use browser DevTools → Network tab to inspect requests/responses
@@ -944,8 +999,8 @@ function cleanupOldRows() {
 ════════════════════════════════════════════════════════════════
 
   WEB_APP URL
-  https://script.google.com/macros/s/AKfycbxTqE2wDUh20h60mrc2Yh52cH4IhNIgSUSQsJWLc9QReVr7rKZAlVF4JhiLqkTLPxny/exec
+  https://script.google.com/macros/s/AKfycbxt7iIzKDsSu1LBNAQTZ1aMVtq1iWCIDAdnLm3b07aSoYVAp5d1M22iyjLJzjZVp251/exec
 
   Deployment ID
-  AKfycbxTqE2wDUh20h60mrc2Yh52cH4IhNIgSUSQsJWLc9QReVr7rKZAlVF4JhiLqkTLPxny
+  AKfycbxt7iIzKDsSu1LBNAQTZ1aMVtq1iWCIDAdnLm3b07aSoYVAp5d1M22iyjLJzjZVp251
 */
